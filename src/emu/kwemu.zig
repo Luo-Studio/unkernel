@@ -104,7 +104,7 @@ const ppn_mask: u64 = (1 << 44) - 1;
 
 /// Block table: 2-way set associative (a pair of hot blocks whose pcs
 /// collide must not evict each other forever).
-const nsets = 16384;
+pub const nsets = 16384;
 const nblocks = 2 * nsets;
 /// Op arena (16 bytes per op, 7 MiB). With 128K ops, node's startup
 /// filled it every ~2M instructions (about 270 resets per `npx --version`,

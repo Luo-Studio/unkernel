@@ -94,6 +94,10 @@ pub const cap_table: u32 = 16;
 /// crypto translated inline). A host sets it only after validating a module
 /// with SIMD instructions (V8 on x86-64 needs SSE4.1).
 pub const cap_simd: u32 = 32;
+/// The engine compiles wasm tail calls (return_call_indirect): with
+/// -Dkwemu-jit-chain a module's exit enters the next compiled block itself
+/// (`Emit.chain`) instead of returning to `run`.
+pub const cap_tail: u32 = 64;
 
 /// The host offers env.table (cap_table), so the ISA may translate ops into
 /// calls of kwemu functions (A64: `generic` ops). Set by every CPU's
@@ -101,6 +105,18 @@ pub const cap_simd: u32 = 32;
 pub var table_ok: bool = false;
 /// The host compiles SIMD (cap_simd); set like `table_ok`.
 pub var simd_ok: bool = false;
+/// Modules chain into the next compiled block (-Dkwemu-jit-chain, the host
+/// offers env.table and tail calls, and the stubs' table slots are
+/// consecutive, so that pool entry i is table slot chain_base + i); set
+/// like `table_ok`. The linker need not keep them in order (wasm-ld put
+/// Stub(1), Stub(0) and opexec.jitGeneric before Stub(2) in one build,
+/// Stub(1023) before Stub(0) in another): chain_base is the base most
+/// stubs agree on, and an entry whose stub is elsewhere is never used
+/// (`chain_skip`), as long as at most `chain_max_skip` are.
+pub var chain_ok: bool = false;
+pub var chain_base: u32 = 0;
+pub var chain_skip: [npool / 64]u64 = @splat(0);
+const chain_max_skip = 16;
 /// Most blocks in one compiled region (see "regions" below).
 pub const max_members = 16;
 /// A region compiled for a page also takes the blocks of that page that have
@@ -253,6 +269,27 @@ fn askHost(st: *State) void {
     st.caps = kw_host_jit_caps();
     table_ok = st.caps & cap_available != 0 and st.caps & cap_table != 0;
     simd_ok = st.caps & cap_available != 0 and st.caps & cap_simd != 0;
+    // Through a volatile pointer: the table slots `enter` calls are the
+    // words of `pool` in memory. wasm-ld orders the stubs' table entries
+    // mostly by number, with a few elsewhere (Stub(1023) first in one build,
+    // Stub(1) and Stub(0) out of order in another): of a few candidate bases,
+    // keep the one that leaves the fewest entries out.
+    const words: *const volatile [npool]JitFn = &pool;
+    var skipped: usize = npool;
+    for ([_]usize{ 0, 1, 2, npool / 2, npool - 2, npool - 1 }) |c| {
+        const base = @as(u32, @intCast(@intFromPtr(words[c]))) -% @as(u32, @intCast(c));
+        var n: usize = 0;
+        for (0..npool) |i| n += @intFromBool(@as(u32, @intCast(@intFromPtr(words[i]))) != base +% @as(u32, @intCast(i)));
+        if (n < skipped) {
+            skipped = n;
+            chain_base = base;
+        }
+    }
+    for (0..npool) |i| {
+        const off = @as(u32, @intCast(@intFromPtr(words[i]))) != chain_base +% @as(u32, @intCast(i));
+        if (off) chain_skip[i / 64] |= @as(u64, 1) << @intCast(i % 64) else chain_skip[i / 64] &= ~(@as(u64, 1) << @intCast(i % 64));
+    }
+    chain_ok = options.jit_chain and skipped <= chain_max_skip and table_ok and st.caps & cap_tail != 0;
     st.threshold = if (st.caps & cap_available == 0)
         never
     else if (st.caps & cap_eager != 0)
@@ -420,6 +457,7 @@ fn allocSlot(cpu: *Cpu) usize {
     while (true) : (tries += 1) {
         const i = st.hand;
         st.hand = (i + 1) % npool;
+        if (chain_ok and chain_skip[i / 64] >> @intCast(i % 64) & 1 != 0) continue; // not at chain_base + i
         const o = st.owner[i];
         if (o == 0) return i;
         if (referenced(cpu, i) and tries < 2 * npool) continue; // second chance
@@ -955,6 +993,12 @@ pub fn Jit(comptime I: type) type {
             /// Statistics: which kind of site the next `I.sync` serves
             /// (Jx.sync_site + site).
             site: u8 = 0,
+            /// -Dkwemu-jit-chain (`chain_ok`): exits that may enter the next
+            /// block branch to the chain block (`leave`), nested in the exit
+            /// block, whose code tries that first (`emitChain`).
+            chain: bool = false,
+            /// Nesting level of a single-block module's self-loop.
+            loop_at: u32 = 0,
 
             pub fn op(e: *Emit, b: u8) void {
                 if (e.pos < buf_size) {
@@ -1098,6 +1142,32 @@ pub fn Jit(comptime I: type) type {
                 e.op(W.br);
                 e.uleb(e.nest - 1);
             }
+            /// Leave through an exit that may continue in the next compiled
+            /// block (l_npc and l_code set, l_code done or done_side, jl
+            /// exact): to the chain block if there is one, else as brExit.
+            pub fn leave(e: *Emit) void {
+                e.op(W.br);
+                e.uleb(e.nest - (if (e.chain) @as(u32, 2) else 1));
+            }
+            /// Side exit at op k of block b (outside a region) towards pc. With
+            /// a chain block it refunds the rest of b itself and leaves "done"
+            /// (as a region's side exits do), so that every path into the chain
+            /// block has an exact jl; else `run` refunds (code_side + k).
+            pub fn sideExit(e: *Emit, pc: u64, k: usize, b: *const Block) void {
+                if (!e.chain) {
+                    e.exit(pc, code_side + k);
+                    return e.brExit();
+                }
+                const refund = b.ninsn - (k + 1);
+                if (refund > 0) {
+                    e.get(l_jl);
+                    e.k64(refund);
+                    e.op(W.i64_add);
+                    e.set(l_jl);
+                }
+                e.exit(pc, code_done_side);
+                e.leave();
+            }
             /// Call the kwemu function at table index `f` (type 0: four i64
             /// arguments on the stack, an i64 result) through env.table.
             pub fn callTable(e: *Emit, f: u64) void {
@@ -1184,7 +1254,7 @@ pub fn Jit(comptime I: type) type {
                 e.site = 1;
                 if (@hasDecl(I, "syncHead")) I.syncHead(e) else I.sync(e);
                 e.op(W.br);
-                e.uleb(e.nest - 2); // the loop
+                e.uleb(e.nest - e.loop_at); // the loop
             }
 
             /// if (l_npc == member t's pc) toMember(t)
@@ -1247,7 +1317,7 @@ pub fn Jit(comptime I: type) type {
                 if (rg.memberAt(pc)) |t| e.toMember(rg, t);
                 e.statInc(Jx.region_out);
                 e.exit(pc, code_done_side);
-                e.brExit();
+                e.leave();
             }
 
             /// -Dkwemu-stats: count Stats.jx[i] in the generated code.
@@ -1617,8 +1687,13 @@ pub fn Jit(comptime I: type) type {
             e.use = &use;
             I.prologue(&e, use);
             e.open(W.block, W.void_t); // exit
+            e.chain = chain_ok and closedAtEmit(cpu, b, if (rg) |r| r.n else 1);
+            if (e.chain) e.open(W.block, W.void_t); // chain (`leave`)
             if (rg) |r| emitMembers(&e, cpu, r) else {
-                if (self_loop) e.open(W.loop, W.void_t);
+                if (self_loop) {
+                    e.open(W.loop, W.void_t);
+                    e.loop_at = e.nest;
+                }
                 var pc = b.pc;
                 for (all[0..u], 0..) |o, k| {
                     I.emitOp(&e, o, k, pc, b, self_loop);
@@ -1626,6 +1701,11 @@ pub fn Jit(comptime I: type) type {
                 }
                 if (!full) e.handBack(u, pc);
                 if (self_loop) e.close();
+                // The terminator set l_npc and l_code = done: fall into the chain block.
+            }
+            if (e.chain) {
+                e.close();
+                emitChain(&e, use, rg != null);
             }
             e.close();
 
@@ -1647,6 +1727,20 @@ pub fn Jit(comptime I: type) type {
             e.patch(code_sec);
             if (!e.ok) return error.Overflow;
             return e.pos;
+        }
+
+        /// Whether a module of n members for b will take no further members, so
+        /// that its exits may chain (`emitChain`): growth disabled
+        /// (-Dkwemu-jit-grow=0), the region full, or b a self-loop's own module
+        /// (`install` closes those). An open region's exits keep returning to
+        /// `run`, whose noteExit grows it along hot exits; once it is full, it is
+        /// compiled again, with the chain block. (A region closed because it did
+        /// not fit the buffer is not known here; its exits do not chain.)
+        fn closedAtEmit(cpu: *Cpu, b: *const Block, n: usize) bool {
+            const st = &cpu.priv.jit;
+            if (st.grow_threshold == std.math.maxInt(u32)) return true;
+            if (n >= @min(st.region_max, max_members)) return true;
+            return n == 1 and selfLoop(cpu, b);
         }
 
         /// Index of the decoded block at pc t that may join b's region: valid under
@@ -1825,7 +1919,7 @@ pub fn Jit(comptime I: type) type {
                 // The terminator set l_npc (and l_code = done): continue at a member.
                 I.memberTail(e, rg, b, all[all.len - 1]);
                 e.statInc(Jx.region_out);
-                e.brExit();
+                e.leave();
             }
             e.close();
         }
@@ -1886,6 +1980,187 @@ pub fn Jit(comptime I: type) type {
             e.get(l_tg);
             e.set(l_g);
             e.statInc(Jx.region_hops);
+        }
+
+        /// The chain block's code (-Dkwemu-jit-chain, `chain_ok`), reached only
+        /// through `leave` (or the fall-through after a single block's
+        /// terminator): the pass left through an exit (terminator or side exit,
+        /// never a hand-back or a stop) with l_npc set, l_code done or
+        /// done_side and jl exact (side exits refunded the rest of their
+        /// block: `sideExit`, `regionSide`). It writes the registers and pc
+        /// back, then does what `run` would do between two compiled passes and
+        /// enters the next block itself, with a tail call into its slot:
+        ///  - `I.poll` says nothing stops it (an interrupt pending, code changed
+        ///    by another CPU), as `run`'s check after a compiled pass;
+        ///  - the block at pc is looked up exactly as `lookup` does (pc and
+        ///    a tgen equal to one of the two exec-TLB generations of its
+        ///    page's set; the set from pc at run time, so that the code still
+        ///    depends only on pc), and is compiled (`ready`);
+        ///  - the budget covers all of it (`run` single-steps otherwise);
+        ///  - it is charged in full, marked referenced (clock), and named in
+        ///    cpu.jit.cur (`enter`); a region dispatches on that.
+        /// Otherwise it returns as the exit block does, and `run` decides.
+        /// Safe against slot release: nothing in compiled code frees a slot or
+        /// rewrites a block (only `run` does, between entries), and a block's
+        /// compiled `st` names a slot that holds its region's code or still the
+        /// stub (the host installs asynchronously), which hands op 0 back with
+        /// cur naming the block, as from `run`. A tail call keeps the host stack
+        /// flat however long the chain; the budget and the poll bound it, as
+        /// they bound `run`. The argument list has one fixed shape (the host's
+        /// register rewrite matches it literally): local.get 0, 1, 2, 3, the
+        /// slot index local, then return_call_indirect type 0, table 0.
+        fn emitChain(e: *Emit, use: Use, region: bool) void {
+            const t_a = I.l_va;
+            const t_x = I.l_e;
+            const t_g0 = l_tg;
+            const t_g1 = l_g;
+            const t_st = l_cur;
+            I.epilogue(e, use);
+            e.get(l_x);
+            e.addr();
+            e.get(I.l_npc);
+            e.mem(W.i64_store, 3, 32 * 8);
+            if (region) regionExit(e); // (l_cur is free from here on)
+            e.open(W.block, W.void_t); // no chain
+            const no = e.nest;
+            I.poll(e);
+            e.op(W.br_if);
+            e.uleb(e.nest - no);
+            // t_a = &blocks[blockSet(npc)]
+            e.get(l_cpu);
+            e.k64(blocks_off);
+            e.op(W.i64_add);
+            e.get(I.l_npc);
+            e.k64(1);
+            e.op(W.i64_shr_u);
+            e.get(I.l_npc);
+            e.k64(15);
+            e.op(W.i64_shr_u);
+            e.op(W.i64_xor);
+            e.k64(kwemu.nsets - 1);
+            e.op(W.i64_and);
+            e.k64(2 * @sizeOf(Block));
+            e.op(W.i64_mul);
+            e.op(W.i64_add);
+            e.set(t_a);
+            // the generations of npc's exec-TLB set
+            e.get(l_cpu);
+            e.k64(tlb_x_off + @offsetOf(XTlb, "gen"));
+            e.op(W.i64_add);
+            e.get(I.l_npc);
+            e.k64(12);
+            e.op(W.i64_shr_u);
+            e.k64(xtlb_sets - 1);
+            e.op(W.i64_and);
+            e.k64(2 * @sizeOf(XTlb));
+            e.op(W.i64_mul);
+            e.op(W.i64_add);
+            e.tee(t_x);
+            e.addr();
+            e.mem(W.i64_load, 3, 0);
+            e.set(t_g0);
+            e.get(t_x);
+            e.addr();
+            e.mem(W.i64_load, 3, @sizeOf(XTlb));
+            e.set(t_g1);
+            // way 0, else way 1 (`lookup`), as branch chains
+            e.open(W.block, W.void_t); // hit
+            const hit = e.nest;
+            e.open(W.block, W.void_t); // way 1
+            chainProbe(e, t_a, t_g0, t_g1, t_st, e.nest, hit);
+            e.close();
+            e.get(t_a);
+            e.k64(@sizeOf(Block));
+            e.op(W.i64_add);
+            e.set(t_a);
+            chainProbe(e, t_a, t_g0, t_g1, t_st, no, hit);
+            e.op(W.br);
+            e.uleb(e.nest - no);
+            e.close();
+            // compiled (`ready`)
+            e.get(t_a);
+            e.addr();
+            e.mem(W.i64_load32_u, 2, jst_off);
+            e.tee(t_st);
+            e.k64(compiled);
+            e.op(W.i64_lt_u);
+            e.op(W.br_if);
+            e.uleb(e.nest - no);
+            // the budget covers it: charge it
+            e.get(t_a);
+            e.addr();
+            e.mem(W.i64_load16_u, 1, @offsetOf(Block, "ninsn"));
+            e.set(t_g0);
+            e.get(l_jl);
+            e.get(t_g0);
+            e.op(W.i64_lt_u);
+            e.op(W.br_if);
+            e.uleb(e.nest - no);
+            e.get(l_jl);
+            e.get(t_g0);
+            e.op(W.i64_sub);
+            e.set(l_jl);
+            // referenced (clock), and the block entered (`enter`)
+            e.get(t_a);
+            e.addr();
+            e.get(t_st);
+            e.k64(ref_bit);
+            e.op(W.i64_or);
+            e.mem(W.i64_store32, 2, jst_off);
+            e.get(l_cpu);
+            e.addr();
+            e.get(t_a);
+            e.mem(W.i64_store, 3, jit_off + @offsetOf(State, "cur"));
+            // its slot
+            e.get(t_st);
+            e.k64(slot_mask);
+            e.op(W.i64_and);
+            e.k64(chain_base);
+            e.op(W.i64_add);
+            e.set(t_a);
+            e.get(l_x);
+            e.get(l_cpu);
+            e.get(l_irq);
+            e.get(l_jl);
+            e.get(t_a);
+            if (e.mem32) e.op(W.i32_wrap);
+            e.op(0x13); // return_call_indirect
+            e.uleb(0); // type 0
+            e.uleb(0); // table 0 (env.table)
+            e.close();
+            // no chain: return (jl << 8) | code, as the exit block's end does
+            e.get(l_jl);
+            e.k64(8);
+            e.op(W.i64_shl);
+            e.get(I.l_code);
+            e.op(W.i64_or);
+            e.op(W.@"return");
+        }
+
+        /// The block at t_a holds pc l_npc and is valid under one of the
+        /// generations t_g0, t_g1 (`lookup`'s test): branch to level `hit`,
+        /// else (pc differs) to level `miss`, else fall through (tgen differs).
+        fn chainProbe(e: *Emit, t_a: u32, t_g0: u32, t_g1: u32, t_tmp: u32, miss: u32, hit: u32) void {
+            e.get(t_a);
+            e.addr();
+            e.mem(W.i64_load, 3, @offsetOf(Block, "pc"));
+            e.get(I.l_npc);
+            e.op(W.i64_ne);
+            e.op(W.br_if);
+            e.uleb(e.nest - miss);
+            e.get(t_a);
+            e.addr();
+            e.mem(W.i64_load, 3, @offsetOf(Block, "tgen"));
+            e.tee(t_tmp);
+            e.get(t_g0);
+            e.op(W.i64_eq);
+            e.op(W.br_if);
+            e.uleb(e.nest - hit);
+            e.get(t_tmp);
+            e.get(t_g1);
+            e.op(W.i64_eq);
+            e.op(W.br_if);
+            e.uleb(e.nest - hit);
         }
 
         /// Epilogue part: name the member the code leaves from.

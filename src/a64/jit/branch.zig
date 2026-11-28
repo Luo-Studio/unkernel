@@ -6,8 +6,9 @@
 //! branches (b_f, bl_f), b, bl, goto, and the indirect ones (br, blr).
 //!
 //! How each kind leaves (the core's Emit, jitcore.zig):
-//!  - side exits: taken -> outside a region `e.exit(target, jc.code_side +
-//!    at.k)` + `e.brExit()` (`run` refunds the rest of the block); in a
+//!  - side exits: taken -> outside a region `e.sideExit(target, at.k, at.b)`
+//!    (`run` refunds the rest of the block, or with -Dkwemu-jit-chain the
+//!    exit does and leaves through the chain block); in a
 //!    region (`e.rg != null`) `e.regionSide(rg, target, at.k, at.b)`, which
 //!    refunds the rest of the member and continues at a member (through its
 //!    checked entry: poll, budget, decode and generation checks) or leaves;
@@ -120,8 +121,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             taken(e, o);
             e.open(W.@"if", W.void_t);
             if (e.rg) |rg| e.regionSide(rg, o.imm, at.k, at.b) else {
-                e.exit(o.imm, jc.code_side + at.k);
-                e.brExit();
+                e.sideExit(o.imm, at.k, at.b);
             }
             e.close();
         },
