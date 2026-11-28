@@ -1687,7 +1687,7 @@ pub fn Jit(comptime I: type) type {
             e.use = &use;
             I.prologue(&e, use);
             e.open(W.block, W.void_t); // exit
-            e.chain = chain_ok;
+            e.chain = chain_ok and closedAtEmit(cpu, b, if (rg) |r| r.n else 1);
             if (e.chain) e.open(W.block, W.void_t); // chain (`leave`)
             if (rg) |r| emitMembers(&e, cpu, r) else {
                 if (self_loop) {
@@ -1727,6 +1727,20 @@ pub fn Jit(comptime I: type) type {
             e.patch(code_sec);
             if (!e.ok) return error.Overflow;
             return e.pos;
+        }
+
+        /// Whether a module of n members for b will take no further members, so
+        /// that its exits may chain (`emitChain`): growth disabled
+        /// (-Dkwemu-jit-grow=0), the region full, or b a self-loop's own module
+        /// (`install` closes those). An open region's exits keep returning to
+        /// `run`, whose noteExit grows it along hot exits; once it is full, it is
+        /// compiled again, with the chain block. (A region closed because it did
+        /// not fit the buffer is not known here; its exits do not chain.)
+        fn closedAtEmit(cpu: *Cpu, b: *const Block, n: usize) bool {
+            const st = &cpu.priv.jit;
+            if (st.grow_threshold == std.math.maxInt(u32)) return true;
+            if (n >= @min(st.region_max, max_members)) return true;
+            return n == 1 and selfLoop(cpu, b);
         }
 
         /// Index of the decoded block at pc t that may join b's region: valid under
