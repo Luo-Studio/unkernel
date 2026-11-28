@@ -1,0 +1,131 @@
+From 2102fbd695e014d459a50775c21ae1caf3ebd4f0 Mon Sep 17 00:00:00 2001
+From: i-kernel <i-kernel@localhost>
+Date: Sat, 28 Nov 2026 20:29:13 +0000
+Subject: [PATCH] mm: kw_randmaps=boot, a per-boot (per-resume) address space
+ layout on wasm
+
+Randomize the layout of user address spaces once per boot, and again when
+a snapshot is resumed (vmfork notifier), instead of once per exec. Every
+process of one machine then maps ld.so, libc, interpreters, PIE binaries,
+stack and brk at the same addresses, so kwemu reuses decoded and
+JIT-compiled blocks across processes (keyed by virtual pc, revalidated by
+physical page), while each machine (each session resumed from a common
+snapshot) still has its own random layout. The stack's low bits put the
+stack top half of kwemu's direct-mapped data TLB (1024 pages) away from
+mmap_base, so their hottest pages never evict each other. Off unless
+kw_randmaps=boot is on the command line.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Hn88H1F3e4a2WjLu8J5bfr
+---
+ mm/util.c | 76 +++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 76 insertions(+)
+
+diff --git a/mm/util.c b/mm/util.c
+index e5f0989b1..509efca8c 100644
+--- a/mm/util.c
++++ b/mm/util.c
+@@ -338,10 +338,77 @@ EXPORT_SYMBOL(vma_set_file);
+ #define STACK_RND_MASK (0x7ff >> (PAGE_SHIFT - 12))     /* 8MB of VA */
+ #endif
+ 
++#ifdef CONFIG_WASM
++/*
++ * kw_randmaps=boot: randomize the layout of user address spaces once per
++ * boot, and again whenever a snapshot is resumed (the vmfork notifier),
++ * instead of once per exec. Every process of a machine then maps ld.so,
++ * libc, interpreters, PIE binaries, its stack and its brk at the same
++ * addresses, which lets kwemu reuse decoded and JIT-compiled blocks across
++ * processes (it keys them by virtual pc and revalidates them by physical
++ * page), while each machine (each session resumed from one snapshot) still
++ * gets its own random layout. The stack's low bits are chosen so that the
++ * stack top and mmap_base are half of kwemu's direct-mapped data TLB
++ * (1024 pages) apart, so their hottest pages never evict each other.
++ */
++#include <linux/notifier.h>
++
++static bool kw_boot_randmaps __ro_after_init;
++static unsigned long kw_mmap_rnd, kw_stack_rnd, kw_brk_rnd;
++
++#define KW_DTLB_PAGES	1024UL
++
++static void kw_draw_randmaps(void)
++{
++	kw_mmap_rnd = (get_random_long() & ((1UL << mmap_rnd_bits) - 1)) << PAGE_SHIFT;
++	kw_stack_rnd = get_random_long() & STACK_RND_MASK;
++	kw_brk_rnd = (get_random_long() % (SZ_1G >> PAGE_SHIFT)) << PAGE_SHIFT;
++}
++
++static int kw_randmaps_resumed(struct notifier_block *nb, unsigned long action, void *data)
++{
++	kw_draw_randmaps();
++	return NOTIFY_DONE;
++}
++
++static struct notifier_block kw_randmaps_nb = { .notifier_call = kw_randmaps_resumed };
++
++static int __init kw_randmaps_setup(char *s)
++{
++	kw_boot_randmaps = s && !strcmp(s, "boot");
++	return 0;
++}
++early_param("kw_randmaps", kw_randmaps_setup);
++
++static int __init kw_randmaps_init(void)
++{
++	if (!kw_boot_randmaps)
++		return 0;
++	kw_draw_randmaps();
++	register_random_vmfork_notifier(&kw_randmaps_nb);
++	return 0;
++}
++late_initcall(kw_randmaps_init);
++
++/* The stack's random pages for this exec (mm->mmap_base is already set). */
++static unsigned long kw_stack_pages(unsigned long stack_top)
++{
++	unsigned long top = PAGE_ALIGN(stack_top) >> PAGE_SHIFT;
++	unsigned long base = current->mm->mmap_base >> PAGE_SHIFT;
++	unsigned long low = (top - base - KW_DTLB_PAGES / 2) & (KW_DTLB_PAGES - 1);
++
++	return ((kw_stack_rnd & ~(KW_DTLB_PAGES - 1)) | low) & STACK_RND_MASK;
++}
++#endif
++
+ unsigned long randomize_stack_top(unsigned long stack_top)
+ {
+ 	unsigned long random_variable = 0;
+ 
++#ifdef CONFIG_WASM
++	if ((current->flags & PF_RANDOMIZE) && kw_boot_randmaps)
++		return PAGE_ALIGN(stack_top) - (kw_stack_pages(stack_top) << PAGE_SHIFT);
++#endif
+ 	if (current->flags & PF_RANDOMIZE) {
+ 		random_variable = get_random_long();
+ 		random_variable &= STACK_RND_MASK;
+@@ -393,6 +460,10 @@ unsigned long __weak arch_randomize_brk(struct mm_struct *mm)
+ 	if (!IS_ENABLED(CONFIG_64BIT) || is_compat_task())
+ 		return randomize_page(mm->brk, SZ_32M);
+ 
++#ifdef CONFIG_WASM
++	if (kw_boot_randmaps && mm->brk + kw_brk_rnd > mm->brk)
++		return mm->brk + kw_brk_rnd;
++#endif
+ 	return randomize_page(mm->brk, SZ_1G);
+ }
+ 
+@@ -400,6 +471,11 @@ unsigned long arch_mmap_rnd(void)
+ {
+ 	unsigned long rnd;
+ 
++#ifdef CONFIG_WASM
++	if (kw_boot_randmaps)
++		return kw_mmap_rnd;
++#endif
++
+ #ifdef CONFIG_HAVE_ARCH_MMAP_RND_COMPAT_BITS
+ 	if (is_compat_task())
+ 		rnd = get_random_long() & ((1UL << mmap_rnd_compat_bits) - 1);
+-- 
+2.43.0
+
