@@ -931,13 +931,18 @@ pub const Cpu = extern struct {
         // ops, or with new contents): it goes on counting towards the
         // compile threshold.
         const heat: u32 = if (jc.enabled and b.pc == pc and b.host == host and b.jx.st < jc.compiled) b.jx.st else jc.never;
+        // ... in the stage it was in (before or after its probe).
+        const heat_hits: u32 = if (jc.enabled) b.jx.hits else 0;
         if (stats_on) a64_tier.axDecode(self, b, pc, host);
         if (stats_on and heat == jc.never) a64_tier.axLost(self, b, false);
         if (jc.enabled) jc.drop(self, b); // its code belongs to the old contents
         D.decode(self, b, pc, host);
         b.tgen = gen;
         b.jx = if (jc.enabled) jc.newBlock(self) else .{};
-        if (jc.enabled and heat != jc.never) b.jx.st = heat;
+        if (jc.enabled and heat != jc.never) {
+            b.jx.st = heat;
+            b.jx.hits = heat_hits;
+        }
         self.markCode(host & ~page_mask, b.mask);
         return b;
     }
