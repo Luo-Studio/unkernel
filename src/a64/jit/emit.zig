@@ -53,6 +53,8 @@ pub const mem = @import("mem.zig");
 pub const branch = @import("branch.zig");
 
 pub const Op = O.Op;
+/// The block hooks of kwemu's block cache (static regions decode targets on demand).
+pub const Blocks = tier.Blocks;
 /// The core instantiated for A64: `C.ready`, `C.noteExit`, ... (tier.zig).
 pub const C = jc.Jit(@This());
 pub const Emit = C.Emit;

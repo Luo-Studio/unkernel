@@ -323,7 +323,7 @@ pub fn victim(cpu: *Cpu, ways: *[2]Block, alt: u8) usize {
     return w;
 }
 
-fn heatOf(cpu: *Cpu, b: *const Block) u32 {
+pub fn heatOf(cpu: *Cpu, b: *const Block) u32 {
     if (b.pc == std.math.maxInt(u64)) return 0;
     const s = b.jx.st;
     if (s >= compiled) return std.math.maxInt(u32);
@@ -1702,7 +1702,14 @@ pub fn Jit(comptime I: type) type {
                 for (I.ops(cpu, m)) |o| {
                     for (I.targets(o, m)) |t| {
                         if (rg.n == limit) return;
-                        if (t) |pc| if (candidate(cpu, b, pc)) |i| addMember(rg, i);
+                        if (t) |pc| {
+                            var ci = candidate(cpu, b, pc);
+                            // Static regions: a target that is not decoded (or not
+                            // valid) yet is decoded now, as it would be later.
+                            if (ci == null and options.jit_region_static and
+                                cpu.decodeForRegion(I.Blocks, pc, rg.idx[0..rg.n])) ci = candidate(cpu, b, pc);
+                            if (ci) |i| addMember(rg, i);
+                        }
                     }
                 }
             }
