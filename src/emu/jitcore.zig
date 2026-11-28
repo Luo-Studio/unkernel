@@ -98,6 +98,19 @@ pub const cap_simd: u32 = 32;
 /// -Dkwemu-jit-chain a module's exit enters the next compiled block itself
 /// (`Emit.chain`) instead of returning to `run`.
 pub const cap_tail: u32 = 64;
+/// The host answers probes (`compile_probe`) and learns block keys
+/// (`compile_key`): a block that got warm (counted `probe_after`
+/// instructions) asks whether the host already holds its compiled module
+/// (from a JIT corpus, or another machine of the same engine), and is then
+/// compiled at once instead of after the full threshold (a cache hit costs
+/// no compile). Caps bits 8..12, when not 0: log2 of `probe_after`; bits
+/// 13..17, when not 0: log2 of the compile threshold (both host tuning).
+pub const cap_probe: u32 = 128;
+/// Default instructions a block counts before it probes.
+const probe_default: u32 = 1 << 12;
+/// BlockState.hits of a block that has not probed yet (hits only counts
+/// for compiled blocks, see `noteHot`).
+const probe_mark: u32 = std.math.maxInt(u32);
 
 /// The host offers env.table (cap_table), so the ISA may translate ops into
 /// calls of kwemu functions (A64: `generic` ops). Set by every CPU's
@@ -143,6 +156,14 @@ extern "unkernel" fn kw_host_jit_compile(ptr: [*]const u8, len: usize, slot: u32
 /// kw_host_jit_compile flags: every module returns 0 at once when called
 /// with cpu = 0 (see `emitModule`).
 const compile_warm: u32 = 1;
+/// flags bit 1: the module's 8-byte block key (`blockKey`) follows it in
+/// the buffer.
+const compile_key: u32 = 2;
+/// flags bit 2: a probe, not a compile: ptr/len is the 8-byte key of a
+/// block, slot 0. The host returns 0 when it holds the block's module (compile
+/// it now), > 0: the countdown to set instead, < 0: no answer (count on to
+/// the threshold).
+const compile_probe: u32 = 4;
 extern "unkernel" fn kw_host_jit_free(slot: u32) void;
 
 /// Per-block fields. Empty without the JIT, so the default build keeps the
@@ -160,6 +181,15 @@ pub const State = if (enabled) extern struct {
     caps: u32,
     /// `st` of a new block: the compile threshold (`never`: JIT unavailable).
     threshold: u32,
+    /// With cap_probe: probe_mark (new blocks probe after probe_after
+    /// instructions when that is below the threshold), else 0.
+    mark: u32,
+    probe_after: u32,
+    /// Key of the block being probed (the probe passes its address).
+    key: u64,
+    /// Probes sent / answered "compile now".
+    probes: u64,
+    probe_hits: u64,
     /// *irq_pending stand-in when cpu->irq_pending is NULL.
     zero: u32,
     /// Written by the stubs (their distinct side effect).
@@ -290,12 +320,32 @@ fn askHost(st: *State) void {
         if (off) chain_skip[i / 64] |= @as(u64, 1) << @intCast(i % 64) else chain_skip[i / 64] &= ~(@as(u64, 1) << @intCast(i % 64));
     }
     chain_ok = options.jit_chain and skipped <= chain_max_skip and table_ok and st.caps & cap_tail != 0;
+    const tlog = (st.caps >> 13) & 31;
     st.threshold = if (st.caps & cap_available == 0)
         never
     else if (st.caps & cap_eager != 0)
         1
+    else if (tlog != 0)
+        @as(u32, 1) << @intCast(@min(tlog, 29))
     else
         std.math.clamp(options.jit_threshold, 1, ref_bit - 1);
+    const plog = (st.caps >> 8) & 31;
+    st.probe_after = if (plog != 0) @as(u32, 1) << @intCast(@min(plog, 29)) else probe_default;
+    st.mark = if (st.caps & cap_available != 0 and st.caps & cap_probe != 0) probe_mark else 0;
+}
+
+/// A block's key for probes: its raw instruction words and its offset in
+/// the page, which (with kwemu's build) decide its module up to the
+/// addresses the host's rebase takes out. Only a hint: a wrong answer
+/// costs a compile, never correctness (the module is always emitted from
+/// the block itself).
+fn blockKey(b: *const Block) u64 {
+    var h: u64 = 0xcbf29ce484222325;
+    h = (h ^ (b.pc & 0xfff)) *% 0x100000001b3;
+    h = (h ^ b.ninsn) *% 0x100000001b3;
+    const w: [*]const u32 = @ptrFromInt(b.host);
+    for (0..b.ninsn) |i| h = (h ^ w[i]) *% 0x100000001b3;
+    return h ^ (h >> 29);
 }
 
 /// kw_host_reset: the host that compiled the slots is gone. Forget every
@@ -341,7 +391,10 @@ pub fn init(cpu: *Cpu) void {
 
 /// Initial JIT state of a newly decoded block.
 pub inline fn newBlock(cpu: *Cpu) BlockState {
-    return .{ .st = cpu.priv.jit.threshold };
+    const st = &cpu.priv.jit;
+    if (st.mark != 0 and st.threshold != never and st.probe_after < st.threshold)
+        return .{ .st = st.probe_after, .hits = probe_mark };
+    return .{ .st = st.threshold };
 }
 
 /// Block-table replacement (kwemu lookupSlow): of a set's two ways, the one
@@ -356,7 +409,7 @@ pub fn victim(cpu: *Cpu, ways: *[2]Block, alt: u8) usize {
     const w: usize = @intFromBool(h1 < h0);
     const keep = &ways[1 - w];
     const s = keep.jx.st;
-    if (s != never and s < compiled) keep.jx.st = s + (cpu.priv.jit.threshold -| s) / 2;
+    if (s != never and s < compiled) keep.jx.st = s + (stageTop(cpu, keep) -| s) / 2;
     return w;
 }
 
@@ -365,7 +418,13 @@ pub fn heatOf(cpu: *Cpu, b: *const Block) u32 {
     const s = b.jx.st;
     if (s >= compiled) return std.math.maxInt(u32);
     if (s == never) return 0;
-    return cpu.priv.jit.threshold -| s;
+    return stageTop(cpu, b) -| s;
+}
+
+/// The countdown a block started its current stage from: probe_after
+/// before its probe, else the threshold.
+inline fn stageTop(cpu: *Cpu, b: *const Block) u32 {
+    return if (b.jx.hits == probe_mark) cpu.priv.jit.probe_after else cpu.priv.jit.threshold;
 }
 
 /// Pool entry + 1 of b's code, 0 = not compiled.
@@ -1451,7 +1510,13 @@ pub fn Jit(comptime I: type) type {
             if (!home) return;
             st.max_bytes = @max(st.max_bytes, @as(u32, @intCast(len)));
             st.size[i] = @intCast(len);
-            if (kw_host_jit_compile(&st.buf, len, tableSlot(i), compile_warm) < 0) {
+            var flags = compile_warm;
+            if (hot and st.caps & cap_probe != 0 and len + 8 <= buf_size) {
+                const k: *align(1) volatile u64 = @ptrCast(&st.buf[len]);
+                k.* = blockKey(b);
+                flags |= compile_key;
+            }
+            if (kw_host_jit_compile(&st.buf, len, tableSlot(i), flags) < 0) {
                 if (hot) b.jx.st = never;
                 st.fails += 1;
                 return;
@@ -1544,8 +1609,29 @@ pub fn Jit(comptime I: type) type {
                 b.jx.st = s - b.ninsn;
                 return .interp;
             }
+            if (b.jx.hits == probe_mark and !probe(cpu, b)) return .interp;
             if (compile(cpu, b)) return .again;
             return if (b.jx.st >= compiled) .compiled else .interp;
+        }
+
+        /// b counted probe_after instructions: ask the host whether it holds
+        /// b's module. True: compile b now; else b counts on.
+        noinline fn probe(cpu: *Cpu, b: *Block) bool {
+            @branchHint(.cold);
+            const st = &cpu.priv.jit;
+            b.jx.hits = 0;
+            st.key = blockKey(b);
+            st.probes += 1;
+            const r = kw_host_jit_compile(@ptrCast(&st.key), 8, 0, compile_probe);
+            if (r == 0) {
+                st.probe_hits += 1;
+                return true;
+            }
+            b.jx.st = if (r > 0)
+                std.math.clamp(@as(u32, @intCast(r)), 1, ref_bit - 1)
+            else
+                @max(1, st.threshold -| st.probe_after);
+            return false;
         }
 
         /// Statistics: how the compiled pass of `b` that returned `code` left it:
