@@ -1687,13 +1687,14 @@ pub fn Jit(comptime I: type) type {
             if (limit <= 1 or selfLoop(cpu, b)) return;
             if (!options.jit_region_static) {
                 if (findRegion(cpu, b, limit)) |i| {
-                for (st.members[i]) |m| {
-                    if (m != 0 and usable(cpu, &cpu.priv.blocks[m - 1])) addMember(rg, m - 1);
-                }
-                freeSlot(cpu, i, .grow);
-                st.grows += 1;
+                    for (st.members[i]) |m| {
+                        if (m != 0 and usable(cpu, &cpu.priv.blocks[m - 1])) addMember(rg, m - 1);
+                    }
+                    freeSlot(cpu, i, .grow);
+                    st.grows += 1;
                 }
             }
+            defer if (options.jit_region_static and options.jit_region_page) staticPage(cpu, b, rg, limit);
             if (!options.jit_region_static) pageWarm(cpu, b, rg, limit);
             var q: usize = 0;
             while (q < rg.n and rg.n < limit) : (q += 1) {
@@ -1704,6 +1705,17 @@ pub fn Jit(comptime I: type) type {
                         if (t) |pc| if (candidate(cpu, b, pc)) |i| addMember(rg, i);
                     }
                 }
+            }
+        }
+
+        /// -Dkwemu-jit-region-page: fill the region with the decoded blocks of b's
+        /// page that could be members, in address order, whatever their heat.
+        fn staticPage(cpu: *Cpu, b: *const Block, rg: *Region, limit: usize) void {
+            const base = b.pc & ~@as(u64, 0xfff);
+            var pc = base;
+            while (pc < base + 4096 and rg.n < limit) : (pc += 4) {
+                const i = candidate(cpu, b, pc) orelse continue;
+                addMember(rg, i);
             }
         }
 
