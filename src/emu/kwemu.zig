@@ -867,6 +867,43 @@ pub const Cpu = extern struct {
         return self.lookupSlow(D, set, pc);
     }
 
+    /// JIT static regions (-Dkwemu-jit-region-static): make the block at pc
+    /// decoded and valid now, so that region membership depends on the code,
+    /// not on what the process happened to run before. Never resets the
+    /// nursery, never evicts a compiled block or one of `keep` (the region's
+    /// members so far): false when it would, or when pc does not translate.
+    pub fn decodeForRegion(self: *Cpu, comptime D: type, pc: u64, keep: []const u32) bool {
+        D.check(pc) catch return false;
+        if (self.priv.ops_used + D.max_slots > self.priv.nursery) return false;
+        const set = blockSet(pc);
+        const ways = self.priv.blocks[set..][0..2];
+        for (ways, set..) |*b, i| {
+            if (b.pc != pc) continue;
+            for (keep) |k| if (k == i) return false;
+            if (b.jx.st >= jc.compiled) return false;
+            _ = self.lookupIn(D, pc) catch return false;
+            return true;
+        }
+        const host = self.execHost(pc) catch return false;
+        const gen = self.execGen(pc);
+        var way: ?usize = null;
+        for (ways, 0..) |*b, w| {
+            if (b.jx.st >= jc.compiled) continue;
+            var kept = false;
+            for (keep) |k| kept = kept or k == set + w;
+            if (kept) continue;
+            if (way == null or jc.heatOf(self, b) < jc.heatOf(self, &ways[way.?])) way = w;
+        }
+        const b = &ways[way orelse return false];
+        jc.drop(self, b);
+        D.decode(self, b, pc, host);
+        b.tgen = gen;
+        b.jx = jc.newBlock(self);
+        self.markCode(host & ~page_mask, b.mask);
+        count(self, "decoded", 1);
+        return true;
+    }
+
     noinline fn lookupSlow(self: *Cpu, comptime D: type, set: usize, pc: u64) D.LookupError!*Block {
         count(self, "lookups_slow", 1);
         try D.check(pc);
