@@ -228,8 +228,7 @@ fn generic(e: *Emit, o: Op, at: At) void {
     e.handBack(at.k, at.pc); // sync reloads on the way out
     e.close();
     if (e.rg) |rg| e.regionSide(rg, at.pc +% 4, at.k, at.b) else {
-        e.exit(at.pc +% 4, jc.code_side + at.k);
-        e.brExit();
+        e.sideExit(at.pc +% 4, at.k, at.b);
     }
     e.close();
 }
