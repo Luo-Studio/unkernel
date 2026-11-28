@@ -1659,7 +1659,11 @@ pub fn Jit(comptime I: type) type {
                 if ((t ^ b.pc) >> 12 == 0) {
                     if (c.tgen != b.tgen or c.host >> 12 != b.host >> 12) continue;
                 } else if (!current(cpu, c)) continue;
-                if (c.jx.st == never or c.jx.st >= compiled or !I.supported(I.ops(cpu, c)[0]) or selfLoop(cpu, c)) return null;
+                // Static regions (-Dkwemu-jit-region-static) also take blocks
+                // compiled elsewhere, as guests: whether a block is compiled yet
+                // depends on timing, and the region's shape must not.
+                const taken = c.jx.st >= compiled and !options.jit_region_static;
+                if (c.jx.st == never or taken or !I.supported(I.ops(cpu, c)[0]) or selfLoop(cpu, c)) return null;
                 return @intCast(i);
             }
             return null;
@@ -1681,14 +1685,16 @@ pub fn Jit(comptime I: type) type {
             rg.idx[0] = blockIndex(cpu, b);
             rg.n = 1;
             if (limit <= 1 or selfLoop(cpu, b)) return;
-            if (findRegion(cpu, b, limit)) |i| {
+            if (!options.jit_region_static) {
+                if (findRegion(cpu, b, limit)) |i| {
                 for (st.members[i]) |m| {
                     if (m != 0 and usable(cpu, &cpu.priv.blocks[m - 1])) addMember(rg, m - 1);
                 }
                 freeSlot(cpu, i, .grow);
                 st.grows += 1;
+                }
             }
-            pageWarm(cpu, b, rg, limit);
+            if (!options.jit_region_static) pageWarm(cpu, b, rg, limit);
             var q: usize = 0;
             while (q < rg.n and rg.n < limit) : (q += 1) {
                 const m = rg.block(q);
