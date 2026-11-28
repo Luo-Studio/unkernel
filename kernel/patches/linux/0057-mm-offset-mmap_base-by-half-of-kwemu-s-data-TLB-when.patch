@@ -1,0 +1,60 @@
+From 45bd5b5be4bda08c5b8266448fe2486bdc22877e Mon Sep 17 00:00:00 2001
+From: i-kernel <i-kernel@localhost>
+Date: Sat, 28 Nov 2026 19:23:32 +0000
+Subject: [PATCH] mm: offset mmap_base by half of kwemu's data TLB when
+ randomization is off (wasm)
+
+With norandmaps the stack top is STACK_TOP and mmap_base is MIN_GAP
+(128 MiB) below it, so the hottest stack pages and ld.so's data / the
+first anonymous maps are a multiple of 4 MiB apart. kwemu's data TLB
+is direct-mapped (1024 entries, index vpn & 1023), so those pages evict
+each other on every access: python loops ran 28-50% slower with the JIT
+on (9% with it off) than under ASLR. A fixed 2 MiB offset keeps the
+layout identical across processes (kwemu reuses decoded and compiled
+blocks when virtual address and physical page match) without the alias.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Hn88H1F3e4a2WjLu8J5bfr
+---
+ mm/util.c | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
+
+diff --git a/mm/util.c b/mm/util.c
+index bf0513d1d..e5f0989b1 100644
+--- a/mm/util.c
++++ b/mm/util.c
+@@ -462,12 +462,31 @@ static unsigned long mmap_base(const unsigned long rnd, const struct rlimit *rli
+ #endif
+ }
+ 
++/*
++ * With randomization off (norandmaps, randomize_va_space=0) the stack top is
++ * STACK_TOP and mmap_base sits a whole number of MiB below it (MIN_GAP), so
++ * the hottest stack pages and the top of the mmap area (ld.so's data, the
++ * first anonymous maps) are a multiple of 4 MiB apart. Wasm runs user code on
++ * kwemu, whose data TLB is direct-mapped (1024 entries, vpn & 1023): such
++ * pages evict each other on every access. A fixed offset of half the TLB
++ * keeps the layout the same in every process (kwemu reuses decoded and
++ * compiled blocks across processes when the addresses match) without the
++ * alias.
++ */
++#ifdef CONFIG_WASM
++#define ARCH_MMAP_NORND_OFFSET	(512UL << PAGE_SHIFT)
++#else
++#define ARCH_MMAP_NORND_OFFSET	0UL
++#endif
++
+ void arch_pick_mmap_layout(struct mm_struct *mm, const struct rlimit *rlim_stack)
+ {
+ 	unsigned long random_factor = 0UL;
+ 
+ 	if (current->flags & PF_RANDOMIZE)
+ 		random_factor = arch_mmap_rnd();
++	else
++		random_factor = ARCH_MMAP_NORND_OFFSET;
+ 
+ 	if (mmap_is_legacy(rlim_stack)) {
+ 		mm->mmap_base = TASK_UNMAPPED_BASE + random_factor;
+-- 
+2.43.0
+
