@@ -287,8 +287,14 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
     // from which block, for jit.C.countNext.
     var xk: u32 = 0;
     var xb: *const Block = undefined;
+    // -Dkwemu-jit-hot: the block compiled code left at last (jc.sample).
+    var hot: ?*Block = null;
+    if (jc.hot_on and cpu.priv.jit.promote != 0) jit.C.promote(cpu);
     while (true) {
-        if (left == 0) return stopEvent(cpu, .budget, .budget, 0);
+        if (left == 0) {
+            if (jc.hot_on) if (hot) |hb| jit.C.sample(cpu, hb);
+            return stopEvent(cpu, .budget, .budget, 0);
+        }
         const b = cpu.lookupIn(Blocks, regs.pc) catch |e| return switch (e) {
             error.Misaligned => event(cpu, .misaligned, 0, regs.pc, 0),
             error.PageFault => event(cpu, .fault, cpu.priv.fault_access, cpu.priv.fault_addr, 0),
@@ -361,7 +367,13 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
                 if (code >= jc.code_done) {
                     if (code >= jc.code_side) left += blk.ninsn - (code - jc.code_side + 1);
                     left_region = true;
-                    if (irq) |p| if (p.* != 0) return stopEvent(cpu, .interrupt, .compiled, blk.pc);
+                    if (jc.hot_on) hot = blk;
+                    if (irq) |p| {
+                        if (p.* != 0) {
+                            if (jc.hot_on) jit.C.sample(cpu, blk);
+                            return stopEvent(cpu, .interrupt, .compiled, blk.pc);
+                        }
+                    }
                     _ = epochCheck(cpu);
                     continue;
                 }

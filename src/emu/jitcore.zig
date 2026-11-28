@@ -124,6 +124,10 @@ pub const max_members = 16;
 /// (`pageWarm`).
 const warm_shift = 2;
 
+/// -Dkwemu-jit-hot: samples before a single-block module becomes a region
+/// (0: off; only without region growth, whose counter `hits` it reuses).
+pub const hot_on = enabled and options.jit_hot != 0 and options.jit_grow == 0;
+
 // Block JIT state (`BlockState.st`): one word, so the per-pass test is a
 // single load.
 /// Not compiled, and never will be (first op unsupported, compile failed,
@@ -174,6 +178,9 @@ pub const State = if (enabled) extern struct {
     /// KiB of the region's module, after which that block joins the region
     /// (`noteHot`; -Dkwemu-jit-grow, tests change it).
     grow_threshold: u32,
+    /// -Dkwemu-jit-hot: block index + 1 of a single-block module to compile
+    /// again as a region at the next kw_run (`sample`, `promote`); 0: none.
+    promote: u32,
     /// Set by `enter`: the entered block; on return, the block the result
     /// code refers to (a region stores the member it left from).
     cur: u64,
@@ -1340,6 +1347,62 @@ pub fn Jit(comptime I: type) type {
         const l_tg = I.l_region + 2;
         const l_g = I.l_region + 3;
 
+        /// -Dkwemu-jit-hot: `run` stopped (interrupt, budget) right after compiled
+        /// code left at b: a sample of where compiled code spends its time. A
+        /// single-block module sampled `jit_hot` times is compiled again as a
+        /// region (`promote`, at the next kw_run).
+        pub fn sample(cpu: *Cpu, b: *Block) void {
+            if (b.jx.st < compiled or b.jx.hits == std.math.maxInt(u32)) return;
+            const st = &cpu.priv.jit;
+            if (st.members[b.jx.st & slot_mask][1] != 0) return;
+            b.jx.hits += 1;
+            if (b.jx.hits < options.jit_hot) return;
+            b.jx.hits = std.math.maxInt(u32); // once
+            st.promote = blockIndex(cpu, b) + 1;
+        }
+
+        /// The block `sample` chose becomes member 0 of a closed region gathered
+        /// from its code (its direct branch targets, side exits and call-return
+        /// sites, breadth-first, decoded on demand; blocks compiled elsewhere
+        /// join as guests), as -Dkwemu-jit-region-static gathers, up to
+        /// `max_members`. Called at kw_run's start, before any lookup.
+        pub noinline fn promote(cpu: *Cpu) void {
+            @branchHint(.cold);
+            const st = &cpu.priv.jit;
+            const i = st.promote - 1;
+            st.promote = 0;
+            const b = &cpu.priv.blocks[i];
+            if (b.jx.st < compiled or st.members[b.jx.st & slot_mask][1] != 0 or !current(cpu, b) or selfLoop(cpu, b)) return;
+            if (cpu.tenuredWorn()) return;
+            windowOpen(cpu);
+            defer _ = windowClose(cpu);
+            if (cpu.irq_pending) |p| {
+                if (p.* != 0) return;
+            }
+            var rg: Region = .{ .cpu = cpu };
+            rg.idx[0] = i;
+            rg.n = 1;
+            var q: usize = 0;
+            while (q < rg.n and rg.n < max_members) : (q += 1) {
+                const m = rg.block(q);
+                for (I.ops(cpu, m)) |o| {
+                    for (I.targets(o, m)) |t| {
+                        if (rg.n == max_members) break;
+                        const pc = t orelse continue;
+                        var ci = candidateFor(cpu, b, pc, true);
+                        if (ci == null and cpu.decodeForRegion(I.Blocks, pc, rg.idx[0..rg.n])) ci = candidateFor(cpu, b, pc, true);
+                        if (ci) |x| addMember(&rg, x);
+                    }
+                }
+            }
+            if (rg.n < 2) return;
+            dropMember(cpu, b, .other); // its single-block module goes
+            install(cpu, &rg, b.pc >> 12, null);
+            // Not compiled (did not fit, failed): back to a single block later.
+            if (b.jx.st < compiled) b.jx.st = st.threshold;
+            b.jx.hits = std.math.maxInt(u32);
+        }
+
         /// Compile b (it got hot); true: `run` must look b up again before it
         /// runs anything (`windowClose`).
         noinline fn compile(cpu: *Cpu, b: *Block) bool {
@@ -1747,6 +1810,9 @@ pub fn Jit(comptime I: type) type {
         /// the current fill of its page (on b's page: also on b's host page), not
         /// compiled, compilable, no self-loop.
         fn candidate(cpu: *Cpu, b: *const Block, t: u64) ?u32 {
+            return candidateFor(cpu, b, t, options.jit_region_static);
+        }
+        fn candidateFor(cpu: *Cpu, b: *const Block, t: u64, guests: bool) ?u32 {
             const set = kwemu.blockSet(t);
             for (cpu.priv.blocks[set..][0..2], set..) |*c, i| {
                 if (c.pc != t) continue;
@@ -1756,7 +1822,7 @@ pub fn Jit(comptime I: type) type {
                 // Static regions (-Dkwemu-jit-region-static) also take blocks
                 // compiled elsewhere, as guests: whether a block is compiled yet
                 // depends on timing, and the region's shape must not.
-                const taken = c.jx.st >= compiled and !options.jit_region_static;
+                const taken = c.jx.st >= compiled and !guests;
                 if (c.jx.st == never or taken or !I.supported(I.ops(cpu, c)[0]) or selfLoop(cpu, c)) return null;
                 return @intCast(i);
             }
