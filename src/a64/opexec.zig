@@ -42,6 +42,10 @@ pub const Next = enum(u8) {
     counter,
     /// This side exit was taken; pc is set.
     side,
+    /// Only inside runOps: this memory op missed the data TLB (or would
+    /// store into decoded code) and did nothing; runOps runs it again
+    /// through the full access path (slowOp).
+    slow,
 };
 
 /// How `runOps` ended: the op that did not continue, and the budget left
@@ -124,8 +128,9 @@ const st_ok: u32 = 0;
 const st_smc: u32 = 1;
 const st_fault: u32 = 2;
 
-inline fn ld(comptime T: type, cpu: *Cpu, va: u64) ?T {
+inline fn ld(comptime fast: bool, comptime T: type, cpu: *Cpu, va: u64) ?T {
     if (cpu.readFast(va, @sizeOf(T))) |hst| return Cpu.hostRead(T, hst);
+    if (fast) return null;
     const v = ldSlow(T, cpu, va);
     if (cpu.priv.a64.fault != 0) {
         cpu.priv.a64.fault = 0;
@@ -139,11 +144,12 @@ noinline fn ldSlow(comptime T: type, cpu: *Cpu, va: u64) T {
         return 0;
     };
 }
-inline fn st(comptime T: type, cpu: *Cpu, va: u64, v: T) u32 {
+inline fn st(comptime fast: bool, comptime T: type, cpu: *Cpu, va: u64, v: T) u32 {
     if (cpu.writeFast(va, @sizeOf(T))) |hst| {
         Cpu.hostWrite(T, hst, v);
         return st_ok;
     }
+    if (fast) return st_fault;
     return stSlow(T, cpu, va, v);
 }
 noinline fn stSlow(comptime T: type, cpu: *Cpu, va: u64, v: T) u32 {
@@ -155,20 +161,22 @@ noinline fn stSlow(comptime T: type, cpu: *Cpu, va: u64, v: T) u32 {
 /// check when both lie in one page, else two accesses in the reference
 /// order (the first fault wins).
 const Two = struct { a: u64, b: u64 };
-inline fn ld2(comptime T: type, cpu: *Cpu, va: u64) ?Two {
+inline fn ld2(comptime fast: bool, comptime T: type, cpu: *Cpu, va: u64) ?Two {
     if (cpu.readFast(va, 2 * @sizeOf(T))) |hst|
         return .{ .a = Cpu.hostRead(T, hst), .b = Cpu.hostRead(T, hst + @sizeOf(T)) };
-    const a = ld(T, cpu, va) orelse return null;
-    const b = ld(T, cpu, va +% @sizeOf(T)) orelse return null;
+    if (fast) return null;
+    const a = ld(false, T, cpu, va) orelse return null;
+    const b = ld(false, T, cpu, va +% @sizeOf(T)) orelse return null;
     return .{ .a = a, .b = b };
 }
 /// Store the low T of v[0..n] at va, va + size, ..., all or nothing.
-inline fn stN(comptime T: type, comptime n: usize, cpu: *Cpu, va: u64, v0: u64, v1: u64, v2: u64, v3: u64) u32 {
+inline fn stN(comptime fast: bool, comptime T: type, comptime n: usize, cpu: *Cpu, va: u64, v0: u64, v1: u64, v2: u64, v3: u64) u32 {
     const v = [4]u64{ v0, v1, v2, v3 };
     if (cpu.writeFast(va, n * @sizeOf(T))) |hst| {
         inline for (0..n) |i| Cpu.hostWrite(T, hst + i * @sizeOf(T), @truncate(v[i]));
         return st_ok;
     }
+    if (fast) return st_fault;
     return stNSlow(T, n, cpu, va, v0, v1, v2, v3);
 }
 noinline fn stNSlow(comptime T: type, comptime n: usize, cpu: *Cpu, va: u64, v0: u64, v1: u64, v2: u64, v3: u64) u32 {
@@ -182,12 +190,13 @@ noinline fn stNSlow(comptime T: type, comptime n: usize, cpu: *Cpu, va: u64, v0:
     inline for (0..n) |i| smc = (cpu.storeChk(T, va +% i * @sizeOf(T), @truncate(v[i])) catch return st_fault) or smc;
     return @intFromBool(smc or cpu.priv.smc != 0);
 }
-/// The op's exit after a store.
-inline fn stored(r: u32) Next {
+/// The op's exit after a store (fast: a miss, which comes back as st_fault,
+/// goes to slowOp).
+inline fn stored(comptime fast: bool, r: u32) Next {
     return switch (r) {
         st_ok => .cont,
         st_smc => .stop,
-        else => .fault,
+        else => if (fast) .slow else .fault,
     };
 }
 
@@ -268,8 +277,11 @@ noinline fn rev1(x: [*]u64, w: u64) void {
 
 /// Execute op `o` (kind `h`, comptime; `w` its first 8 bytes). `end_pc`: the
 /// block's fall-through.
-pub inline fn doOp(comptime h: H, w: u64, o: [*]const Op, x: [*]u64, cpu: *Cpu, end_pc: u64) Next {
+pub inline fn doOp(comptime fast: bool, comptime h: H, w: u64, o: [*]const Op, x: [*]u64, cpu: *Cpu, end_pc: u64) Next {
     const imm = o[0].imm;
+    // A memory op that cannot complete on the fast path (fast: a data-TLB
+    // miss; else a fault) ends here before any effect.
+    const fail: Next = if (fast) .slow else .fault;
     switch (h) {
         .nop => return .cont,
         .movi => {
@@ -453,38 +465,38 @@ pub inline fn doOp(comptime h: H, w: u64, o: [*]const Op, x: [*]u64, cpu: *Cpu, 
             return .cont;
         },
         .ldr8_i, .ldr16_i, .ldr32_i, .ldr64_i => {
-            const v = ld(Width(h), cpu, slot(x, w, 2).* +% imm) orelse return .fault;
+            const v = ld(fast, Width(h), cpu, slot(x, w, 2).* +% imm) orelse return fail;
             slot(x, w, 1).* = if (h == .ldr64_i) v else ext(v, w);
             return .cont;
         },
         .ldr8_w, .ldr16_w, .ldr32_w, .ldr64_w => {
             const b = slot(x, w, 2);
             const base = b.*;
-            const v = ld(Width(h), cpu, base +% (imm & all(fld(w, 6)))) orelse return .fault;
+            const v = ld(fast, Width(h), cpu, base +% (imm & all(fld(w, 6)))) orelse return fail;
             b.* = base +% imm;
             slot(x, w, 1).* = if (h == .ldr64_w) v else ext(v, w);
             return .cont;
         },
         .ldr8_r, .ldr16_r, .ldr32_r, .ldr64_r => {
             const va = slot(x, w, 2).* +% op2(slot(x, w, 3).*, sh(w, 5), sh(w, 6), imm);
-            const v = ld(Width(h), cpu, va) orelse return .fault;
+            const v = ld(fast, Width(h), cpu, va) orelse return fail;
             slot(x, w, 1).* = if (h == .ldr64_r) v else ext(v, w);
             return .cont;
         },
         .str8_i, .str16_i, .str32_i, .str64_i => {
-            return stored(st(Width(h), cpu, slot(x, w, 2).* +% imm, @truncate(slot(x, w, 1).*)));
+            return stored(fast, st(fast, Width(h), cpu, slot(x, w, 2).* +% imm, @truncate(slot(x, w, 1).*)));
         },
         .str8_w, .str16_w, .str32_w, .str64_w => {
             const b = slot(x, w, 2);
             const base = b.*;
-            const r = st(Width(h), cpu, base +% (imm & all(fld(w, 6))), @truncate(slot(x, w, 1).*));
-            if (r == st_fault) return .fault;
+            const r = st(fast, Width(h), cpu, base +% (imm & all(fld(w, 6))), @truncate(slot(x, w, 1).*));
+            if (r == st_fault) return fail;
             b.* = base +% imm;
-            return stored(r);
+            return stored(fast, r);
         },
         .str8_r, .str16_r, .str32_r, .str64_r => {
             const va = slot(x, w, 2).* +% op2(slot(x, w, 3).*, sh(w, 5), sh(w, 6), imm);
-            return stored(st(Width(h), cpu, va, @truncate(slot(x, w, 1).*)));
+            return stored(fast, st(fast, Width(h), cpu, va, @truncate(slot(x, w, 1).*)));
         },
         .ldp32, .ldp64, .ldp32_w, .ldp64_w => {
             const T = Width(h);
@@ -492,7 +504,7 @@ pub inline fn doOp(comptime h: H, w: u64, o: [*]const Op, x: [*]u64, cpu: *Cpu, 
             const b = slot(x, w, 2);
             const base = b.*;
             const va = if (wb) base +% (imm & all(fld(w, 5))) else base +% imm;
-            const v = ld2(T, cpu, va) orelse return .fault;
+            const v = ld2(fast, T, cpu, va) orelse return fail;
             if (wb) b.* = base +% imm;
             if (T == u64) {
                 slot(x, w, 1).* = v.a;
@@ -511,10 +523,10 @@ pub inline fn doOp(comptime h: H, w: u64, o: [*]const Op, x: [*]u64, cpu: *Cpu, 
             const b = slot(x, w, 2);
             const base = b.*;
             const va = if (wb) base +% (imm & all(fld(w, 5))) else base +% imm;
-            const r = stN(T, 2, cpu, va, slot(x, w, 1).*, slot(x, w, 3).*, 0, 0);
-            if (r == st_fault) return .fault;
+            const r = stN(fast, T, 2, cpu, va, slot(x, w, 1).*, slot(x, w, 3).*, 0, 0);
+            if (r == st_fault) return fail;
             if (wb) b.* = base +% imm;
-            return stored(r);
+            return stored(fast, r);
         },
         .ldr_v => return ldrV(cpu, x, w, imm),
         .rev1 => {
@@ -540,7 +552,7 @@ pub inline fn doOp(comptime h: H, w: u64, o: [*]const Op, x: [*]u64, cpu: *Cpu, 
                 .ldr_q_w => base +% (imm & all(fld(w, 6))),
                 else => base +% op2(slot(x, w, 3).*, sh(w, 5), sh(w, 6), imm),
             };
-            const v = ld2(u64, cpu, va) orelse return .fault;
+            const v = ld2(fast, u64, cpu, va) orelse return fail;
             if (h == .ldr_q_w) b.* = base +% imm;
             const d: [*]u64 = @ptrCast(slot(x, w, 1));
             d[0] = v.a;
@@ -556,17 +568,17 @@ pub inline fn doOp(comptime h: H, w: u64, o: [*]const Op, x: [*]u64, cpu: *Cpu, 
                 else => base +% op2(slot(x, w, 3).*, sh(w, 5), sh(w, 6), imm),
             };
             const s: [*]u64 = @ptrCast(slot(x, w, 1));
-            const r = stN(u64, 2, cpu, va, s[0], s[1], 0, 0);
-            if (r == st_fault) return .fault;
+            const r = stN(fast, u64, 2, cpu, va, s[0], s[1], 0, 0);
+            if (r == st_fault) return fail;
             if (h == .str_q_w) b.* = base +% imm;
-            return stored(r);
+            return stored(fast, r);
         },
         .ldp_q, .ldp_q_w => {
             const b = slot(x, w, 2);
             const base = b.*;
             const va = if (h == .ldp_q_w) base +% (imm & all(fld(w, 5))) else base +% imm;
-            const lo = ld2(u64, cpu, va) orelse return .fault;
-            const hi = ld2(u64, cpu, va +% 16) orelse return .fault;
+            const lo = ld2(fast, u64, cpu, va) orelse return fail;
+            const hi = ld2(fast, u64, cpu, va +% 16) orelse return fail;
             if (h == .ldp_q_w) b.* = base +% imm;
             const d1: [*]u64 = @ptrCast(slot(x, w, 1));
             d1[0] = lo.a;
@@ -582,10 +594,10 @@ pub inline fn doOp(comptime h: H, w: u64, o: [*]const Op, x: [*]u64, cpu: *Cpu, 
             const va = if (h == .stp_q_w) base +% (imm & all(fld(w, 5))) else base +% imm;
             const s1: [*]u64 = @ptrCast(slot(x, w, 1));
             const s2: [*]u64 = @ptrCast(slot(x, w, 3));
-            const r = stN(u64, 4, cpu, va, s1[0], s1[1], s2[0], s2[1]);
-            if (r == st_fault) return .fault;
+            const r = stN(fast, u64, 4, cpu, va, s1[0], s1[1], s2[0], s2[1]);
+            if (r == st_fault) return fail;
             if (h == .stp_q_w) b.* = base +% imm;
-            return stored(r);
+            return stored(fast, r);
         },
         .bcond_x, .cbz_x, .tbz_x, .bcond, .cbz, .tbz => {
             const taken = switch (h) {
@@ -644,6 +656,24 @@ fn sdiv(sf: bool, a: u64, b: u64) u64 {
     return @import("dp_reg.zig").sdiv(sf, a, b);
 }
 
+/// Whether doOp(true, h, ...) can return .slow: the kinds that access
+/// memory through ld, ld2, st or stN.
+fn mayMiss(comptime h: H) bool {
+    const n = @tagName(h);
+    if (h == .ldr_v) return false;
+    return std.mem.startsWith(u8, n, "ldr") or std.mem.startsWith(u8, n, "str") or
+        std.mem.startsWith(u8, n, "ldp") or std.mem.startsWith(u8, n, "stp");
+}
+
+/// A memory op that returned .slow from runOps' switch, run through the
+/// full access path (TLB fill, faults, stores into decoded code).
+noinline fn slowOp(w: u64, o: [*]const Op, x: [*]u64, cpu: *Cpu, end_pc: u64) Next {
+    @setEvalBranchQuota(10000);
+    return switch (@as(H, @enumFromInt(@as(u8, @truncate(w))))) {
+        inline else => |h| if (comptime mayMiss(h)) doOp(false, h, w, o, x, cpu, end_pc) else unreachable,
+    };
+}
+
 /// The first 8 bytes of an op in one load.
 inline fn word(o: [*]const Op) u64 {
     return @as(*const u64, @ptrCast(o)).*;
@@ -666,16 +696,22 @@ pub fn runOps(o0: [*]const Op, x: [*]u64, cpu: *Cpu, end_pc: u64, pc0: u64, n: u
     // (a64/performance.md, Rejected designs: the smaller function runs cold
     // code 4-8% faster).
     while (true) {
-        const r: Next = switch (@as(H, @enumFromInt(@as(u8, @truncate(w))))) {
+        var r: Next = switch (@as(H, @enumFromInt(@as(u8, @truncate(w))))) {
             inline else => |h| blk: {
                 if (kwemu.stats_on) {
                     cpu.priv.stats.op_hist[@intFromEnum(h)] += 1;
                     const g = &cpu.priv.stats.jit.hb_gen;
                     if (h != .goto) g[@intCast(g[tier.Ax.cur])] += 1;
                 }
-                break :blk doOp(h, w, o, x, cpu, end_pc);
+                break :blk doOp(true, h, w, o, x, cpu, end_pc);
             },
         };
+        if (r != .cont) {
+            // A memory op off its fast path: its slow path is a call
+            // outside the switch, so the registers it clobbers are put back
+            // on this edge only, not on the hit path of every access.
+            if (r == .slow) r = slowOp(w, o, x, cpu, end_pc);
+        }
         if (r != .cont) {
             if (r == .done and x[ops.zr] == pc0 and left >= n and tier.quiet(cpu)) {
                 left -= n;
