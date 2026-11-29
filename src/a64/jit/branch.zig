@@ -96,20 +96,26 @@ fn taken(e: *Emit, o: Op) void {
         },
         .cbz, .cbz_x => {
             // taken = (a & (~0 >> e)) == 0, inverted by d (CBNZ); e = 32: W
+            // (CBNZ as one test, not an inverted eqz: the engine then
+            // branches on the value itself.)
             cm.get(e, o.a);
             if (o.e == 32) {
                 e.op(W.i32_wrap);
-                e.op(W.i32_eqz);
-            } else e.op(W.i64_eqz);
-            if (o.d != 0) e.op(W.i32_eqz);
+                if (o.d == 0) e.op(W.i32_eqz);
+            } else if (o.d == 0) e.op(W.i64_eqz) else {
+                e.k64(0);
+                e.op(W.i64_ne);
+            }
         },
         .tbz, .tbz_x => {
             // taken = bit d of a == e (TBZ: 0, TBNZ: 1)
             cm.get(e, o.a);
             e.k64(@as(u64, 1) << @intCast(o.d & 63));
             e.op(W.i64_and);
-            e.op(W.i64_eqz);
-            if (o.e != 0) e.op(W.i32_eqz);
+            if (o.e == 0) e.op(W.i64_eqz) else {
+                e.k64(0);
+                e.op(W.i64_ne);
+            }
         },
         else => unreachable,
     }
