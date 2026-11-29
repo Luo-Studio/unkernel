@@ -175,6 +175,11 @@ pub const chain_cache = options.jit_chain and options.jit_chain_cache;
 pub const ncc = if (enabled and chain_cache) 4096 else 0;
 /// Most blocks in one compiled region (see "regions" below).
 pub const max_members = 16;
+/// Whether a region can take further members after its compile (`noteExit`).
+/// Not with one block per module (-Dkwemu-jit-region-max=1): every module
+/// is closed when compiled, so `run` need not track region exits. The unit
+/// tests change region_max at run time.
+pub const grow_possible = enabled and (builtin.is_test or options.jit_region_max > 1);
 /// A region compiled for a page also takes the blocks of that page that have
 /// counted at least threshold >> warm_shift towards the compile threshold
 /// (`pageWarm`).
