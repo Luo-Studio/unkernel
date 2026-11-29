@@ -107,7 +107,7 @@ pub const cap_tail: u32 = 64;
 /// 13..17, when not 0: log2 of the compile threshold (both host tuning).
 pub const cap_probe: u32 = 128;
 /// Default instructions a block counts before it probes.
-const probe_default: u32 = 1 << 12;
+const probe_default: u32 = 1 << 16;
 /// BlockState.hits of a block that has not probed yet (hits only counts
 /// for compiled blocks, see `noteHot`).
 const probe_mark: u32 = std.math.maxInt(u32);
