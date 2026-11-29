@@ -117,6 +117,49 @@ pub var chain_ok: bool = false;
 pub var chain_base: u32 = 0;
 pub var chain_skip: [npool / 64]u64 = @splat(0);
 const chain_max_skip = 16;
+/// The chain cache (-Dkwemu-jit-chain-cache): where a module's chain block
+/// (`emitChain`) finds the compiled block at a next pc, kept per CPU in
+/// `State.cc`, direct mapped by pc. An entry for pc names the block that
+/// holds pc (`blk`), its compiled state (`st`, ref_bit set), its length
+/// (`n`), its table slot (`slot`), and the exec-TLB way under which
+/// `lookup` trusted the block when the entry was written: that way's
+/// generation word (`xoff`, an offset from the cpu) and the generation it
+/// held (`xgen`, the block's tgen). A chain block takes the entry when it
+/// holds its pc and that word still holds xgen. Both halves of what the
+/// full lookup would test then hold:
+///  - the block is trusted: a generation is unique to one fill, and every
+///    event that ends the trust in a page's blocks (flush, retire, a store
+///    into its code, IC IVAU, the way pushed out by another fill) changes
+///    or clears the way's generation word, so no event has to tell the
+///    cache; a block whose tgen was rewritten since (revalidation) was
+///    rewritten because that fill was gone;
+///  - the block is compiled, in that slot, at that pc: an entry exists only
+///    while that is so. `dropMember`, `freeSlot` and `forgetHost` are the
+///    only ways out of the compiled state, and each removes the entries of
+///    the blocks it takes out (`chainDrop`, `chainClear`); a block is
+///    overwritten only after `drop`.
+/// Entries are written only by `chainFill`, when `run` enters a compiled
+/// block it has just looked up: a chain block that misses returns to `run`,
+/// which enters the block as it would without chaining, and the next hop
+/// towards that pc hits.
+pub const ChainEnt = extern struct {
+    pc: u64,
+    xgen: u64,
+    /// The block's address minus the cpu's.
+    blk: u32,
+    st: u32,
+    /// The exec-TLB way's generation word: its address minus the cpu's.
+    xoff: u32,
+    n: u16,
+    slot: u16,
+};
+/// No entry: pc is no block's, and the word at `xoff` (`State.chain_zero`)
+/// never holds `xgen`, whatever pc a guest branches to.
+const chain_none: ChainEnt = .{ .pc = std.math.maxInt(u64), .xgen = 1, .blk = 0, .st = 0, .xoff = czero_off, .n = 0, .slot = 0 };
+pub const chain_cache = options.jit_chain and options.jit_chain_cache;
+/// Entries of the chain cache (a power of two; 32 bytes each, taken from the
+/// op arena's nursery: kwemu.zig, `nops`).
+pub const ncc = if (enabled and chain_cache) 4096 else 0;
 /// Most blocks in one compiled region (see "regions" below).
 pub const max_members = 16;
 /// A region compiled for a page also takes the blocks of that page that have
@@ -214,6 +257,9 @@ pub const State = if (enabled) extern struct {
     /// A64's AESE/AESD/AESMC/AESIMC).
     aes: AesTab,
     buf: [buf_size]u8,
+    /// Always 0 (`chain_none`).
+    chain_zero: u64,
+    cc: [ncc]ChainEnt,
 } else extern struct {};
 
 /// Tables for the compiled AES ops, filled by `init` from core.aes
@@ -316,12 +362,29 @@ pub fn forgetHost(cpu: *Cpu) void {
         bs[i].jx.st = never;
         bs[i].jx.hits = 0;
     }
+    chainClear(cpu);
     askHost(st);
+}
+
+/// Empty the chain cache.
+fn chainClear(cpu: *Cpu) void {
+    if (!chain_cache) return;
+    // Volatile stores: no memset import in the wasm object.
+    const cc: [*]volatile ChainEnt = &cpu.priv.jit.cc;
+    for (0..ncc) |i| cc[i] = chain_none;
+}
+
+/// Block b leaves the compiled state: its chain cache entry goes.
+inline fn chainDrop(cpu: *Cpu, b: *const Block) void {
+    if (!chain_cache) return;
+    const ent = &cpu.priv.jit.cc[@intCast((b.pc >> 2) & (ncc - 1))];
+    if (ent.pc == b.pc) ent.* = chain_none;
 }
 
 /// Called by kw_cpu_init after the block has been zeroed.
 pub fn init(cpu: *Cpu) void {
     const st = &cpu.priv.jit;
+    chainClear(cpu);
     askHost(st);
     st.region_max = @max(1, @min(options.jit_region_max, max_members));
     // 0: never (no member counts that many exits)
@@ -393,7 +456,10 @@ fn freeSlot(cpu: *Cpu, i: usize, why: Why) void {
     for (&st.members[i]) |*m| {
         if (m.* == 0) continue;
         const b = &cpu.priv.blocks[m.* - 1];
-        if (slotOf(b) == i + 1) b.jx.st = st.threshold; // recompiled when hot again
+        if (slotOf(b) == i + 1) {
+            chainDrop(cpu, b);
+            b.jx.st = st.threshold; // recompiled when hot again
+        }
         m.* = 0;
     }
     st.owner[i] = 0;
@@ -422,6 +488,7 @@ noinline fn dropMember(cpu: *Cpu, b: *Block, why: Why) void {
     const i = b.jx.st & slot_mask;
     const me: u16 = @intCast(blockIndex(cpu, b) + 1);
     b.jx.st = never;
+    chainDrop(cpu, b);
     for (cpu.priv.jit.members[i]) |m| {
         if (m != 0 and m != me and slotOf(&cpu.priv.blocks[m - 1]) == i + 1) return;
     }
@@ -433,6 +500,9 @@ pub fn releaseAll(cpu: *Cpu) void {
     for (0..npool) |i| {
         if (cpu.priv.jit.owner[i] != 0) freeSlot(cpu, i, .other);
     }
+    // (`freeSlot` took the entries of the blocks it found; nothing is
+    // compiled now, so nothing may be left.)
+    chainClear(cpu);
 }
 
 /// Clock: whether a live member of pool entry i was entered from `run`
@@ -514,6 +584,26 @@ pub inline fn loopDone(b: *Block, n: u64) void {
     if (s != never and s < compiled) b.jx.st = @intCast(@max(1, s -| n));
 }
 
+/// `run` enters compiled block b (st `s`, ref_bit set): write its chain
+/// cache entry, so that chain blocks which leave towards b.pc find it
+/// (`ChainEnt`). Only when b passes `lookup`'s test now (`Cpu.trustGen`).
+/// Without tail calls nothing reads the cache.
+inline fn chainFill(cpu: *Cpu, b: *const Block, s: u32) void {
+    if (!chain_ok) return;
+    const slot = (s & slot_mask) + chain_base;
+    if (slot > std.math.maxInt(u16) or b.tgen == 0) return;
+    const g = cpu.trustGen(b) orelse return;
+    cpu.priv.jit.cc[@intCast((b.pc >> 2) & (ncc - 1))] = .{
+        .pc = b.pc,
+        .xgen = b.tgen,
+        .blk = @intCast(@intFromPtr(b) - @intFromPtr(cpu)),
+        .st = s,
+        .xoff = @intCast(@intFromPtr(g) - @intFromPtr(cpu)),
+        .n = b.ninsn,
+        .slot = @intCast(slot),
+    };
+}
+
 /// Run `b`'s compiled code (`ready` returned .compiled) with `jl` extra
 /// self-loop instructions allowed; returns (jl_left << 8) | code. Not
 /// inlined: keeps the indirect call out of the interpreter's hot loop.
@@ -522,6 +612,7 @@ pub inline fn loopDone(b: *Block, n: u64) void {
 pub noinline fn enter(cpu: *Cpu, b: *Block, x: [*]u64, jl: u64) u64 {
     const s = b.jx.st;
     b.jx.st = s | ref_bit; // referenced (clock)
+    if (chain_cache) chainFill(cpu, b, s | ref_bit);
     cpu.priv.jit.entries += 1;
     cpu.priv.jit.cur = @intFromPtr(b);
     const irqp: u64 = if (cpu.irq_pending) |p| @intFromPtr(p) else @intFromPtr(&cpu.priv.jit.zero);
@@ -769,6 +860,8 @@ const XTlb = @typeInfo(@FieldType(@FieldType(Cpu, "priv"), "tlb_x")).array.child
 const xtlb_sets = @typeInfo(@FieldType(@FieldType(Cpu, "priv"), "tlb_x")).array.len / 2;
 pub const jit_off = priv_off + @offsetOf(@FieldType(Cpu, "priv"), "jit");
 const jst_off = @offsetOf(Block, "jx") + @offsetOf(BlockState, "st");
+const czero_off = jit_off + @offsetOf(State, "chain_zero");
+const cc_off = jit_off + @offsetOf(State, "cc");
 
 /// Region locals (`I.l_region` ..+3): `br_table` index of the code to run
 /// next (2 m = member m's checked entry, 2 m + 1 = member m itself; see
@@ -2009,12 +2102,27 @@ pub fn Jit(comptime I: type) type {
         /// they bound `run`. The argument list has one fixed shape (the host's
         /// register rewrite matches it literally): local.get 0, 1, 2, 3, the
         /// slot index local, then return_call_indirect type 0, table 0.
+        /// With the chain cache (`chain_cache`, `ChainEnt`) the lookup and the
+        /// compiled test are two compares against the cache entry of pc: its
+        /// pc, and the generation word of the exec-TLB way that trusted the
+        /// block against the generation the entry recorded. A hit stands for
+        /// both tests, and a miss returns to `run` (whose `enter` writes the
+        /// entry). The module carries no lookup and no call: a call would
+        /// make every block a non-leaf function for the host (a stack check
+        /// at entry, and the params saved to the stack and reloaded on the
+        /// hit path; measured +7% on a Python loop). The poll, the budget,
+        /// the charge, the referenced mark and cpu.jit.cur are the module's
+        /// own code.
         fn emitChain(e: *Emit, use: Use, region: bool) void {
             const t_a = I.l_va;
             const t_x = I.l_e;
             const t_g0 = l_tg;
             const t_g1 = l_g;
             const t_st = l_cur;
+            // What the lookup leaves: the block (t_a), its st with ref_bit
+            // (t_st), its length (t_n) and its table slot (t_slot).
+            const t_n = t_g0;
+            const t_slot = t_g1;
             I.epilogue(e, use);
             e.get(l_x);
             e.addr();
@@ -2026,103 +2134,151 @@ pub fn Jit(comptime I: type) type {
             I.poll(e);
             e.op(W.br_if);
             e.uleb(e.nest - no);
-            // t_a = &blocks[blockSet(npc)]
-            e.get(l_cpu);
-            e.k64(blocks_off);
-            e.op(W.i64_add);
-            e.get(I.l_npc);
-            e.k64(1);
-            e.op(W.i64_shr_u);
-            e.get(I.l_npc);
-            e.k64(15);
-            e.op(W.i64_shr_u);
-            e.op(W.i64_xor);
-            e.k64(kwemu.nsets - 1);
-            e.op(W.i64_and);
-            e.k64(2 * @sizeOf(Block));
-            e.op(W.i64_mul);
-            e.op(W.i64_add);
-            e.set(t_a);
-            // the generations of npc's exec-TLB set
-            e.get(l_cpu);
-            e.k64(tlb_x_off + @offsetOf(XTlb, "gen"));
-            e.op(W.i64_add);
-            e.get(I.l_npc);
-            e.k64(12);
-            e.op(W.i64_shr_u);
-            e.k64(xtlb_sets - 1);
-            e.op(W.i64_and);
-            e.k64(2 * @sizeOf(XTlb));
-            e.op(W.i64_mul);
-            e.op(W.i64_add);
-            e.tee(t_x);
-            e.addr();
-            e.mem(W.i64_load, 3, 0);
-            e.set(t_g0);
-            e.get(t_x);
-            e.addr();
-            e.mem(W.i64_load, 3, @sizeOf(XTlb));
-            e.set(t_g1);
-            // way 0, else way 1 (`lookup`), as branch chains
-            e.open(W.block, W.void_t); // hit
-            const hit = e.nest;
-            e.open(W.block, W.void_t); // way 1
-            chainProbe(e, t_a, t_g0, t_g1, t_st, e.nest, hit);
-            e.close();
-            e.get(t_a);
-            e.k64(@sizeOf(Block));
-            e.op(W.i64_add);
-            e.set(t_a);
-            chainProbe(e, t_a, t_g0, t_g1, t_st, no, hit);
-            e.op(W.br);
-            e.uleb(e.nest - no);
-            e.close();
-            // compiled (`ready`)
-            e.get(t_a);
-            e.addr();
-            e.mem(W.i64_load32_u, 2, jst_off);
-            e.tee(t_st);
-            e.k64(compiled);
-            e.op(W.i64_lt_u);
-            e.op(W.br_if);
-            e.uleb(e.nest - no);
+            if (chain_cache) {
+                // The chain cache's entry for npc: a hit when it holds npc and
+                // the exec-TLB way that trusted its block still holds the
+                // generation it held then (`ChainEnt`). A miss returns to
+                // `run`, whose `enter` of the block writes the entry.
+                chainEnt(e);
+                e.tee(t_x);
+                e.addr();
+                e.mem(W.i64_load, 3, @offsetOf(ChainEnt, "pc"));
+                e.get(I.l_npc);
+                e.op(W.i64_ne);
+                e.op(W.br_if);
+                e.uleb(e.nest - no);
+                e.get(l_cpu);
+                e.get(t_x);
+                e.addr();
+                e.mem(W.i64_load32_u, 2, @offsetOf(ChainEnt, "xoff"));
+                e.op(W.i64_add);
+                e.addr();
+                e.mem(W.i64_load, 3, 0);
+                e.get(t_x);
+                e.addr();
+                e.mem(W.i64_load, 3, @offsetOf(ChainEnt, "xgen"));
+                e.op(W.i64_ne);
+                e.op(W.br_if);
+                e.uleb(e.nest - no);
+                e.get(l_cpu);
+                e.get(t_x);
+                e.addr();
+                e.mem(W.i64_load32_u, 2, @offsetOf(ChainEnt, "blk"));
+                e.op(W.i64_add);
+                e.set(t_a);
+                e.get(t_x);
+                e.addr();
+                e.mem(W.i64_load32_u, 2, @offsetOf(ChainEnt, "st"));
+                e.set(t_st);
+                e.get(t_x);
+                e.addr();
+                e.mem(W.i64_load16_u, 1, @offsetOf(ChainEnt, "n"));
+                e.set(t_n);
+                e.get(t_x);
+                e.addr();
+                e.mem(W.i64_load16_u, 1, @offsetOf(ChainEnt, "slot"));
+                e.set(t_slot);
+            } else {
+                // t_a = &blocks[blockSet(npc)]
+                e.get(l_cpu);
+                e.k64(blocks_off);
+                e.op(W.i64_add);
+                e.get(I.l_npc);
+                e.k64(1);
+                e.op(W.i64_shr_u);
+                e.get(I.l_npc);
+                e.k64(15);
+                e.op(W.i64_shr_u);
+                e.op(W.i64_xor);
+                e.k64(kwemu.nsets - 1);
+                e.op(W.i64_and);
+                e.k64(2 * @sizeOf(Block));
+                e.op(W.i64_mul);
+                e.op(W.i64_add);
+                e.set(t_a);
+                // the generations of npc's exec-TLB set
+                e.get(l_cpu);
+                e.k64(tlb_x_off + @offsetOf(XTlb, "gen"));
+                e.op(W.i64_add);
+                e.get(I.l_npc);
+                e.k64(12);
+                e.op(W.i64_shr_u);
+                e.k64(xtlb_sets - 1);
+                e.op(W.i64_and);
+                e.k64(2 * @sizeOf(XTlb));
+                e.op(W.i64_mul);
+                e.op(W.i64_add);
+                e.tee(t_x);
+                e.addr();
+                e.mem(W.i64_load, 3, 0);
+                e.set(t_g0);
+                e.get(t_x);
+                e.addr();
+                e.mem(W.i64_load, 3, @sizeOf(XTlb));
+                e.set(t_g1);
+                // way 0, else way 1 (`lookup`), as branch chains
+                e.open(W.block, W.void_t); // hit
+                const hit = e.nest;
+                e.open(W.block, W.void_t); // way 1
+                chainProbe(e, t_a, t_g0, t_g1, t_st, e.nest, hit);
+                e.close();
+                e.get(t_a);
+                e.k64(@sizeOf(Block));
+                e.op(W.i64_add);
+                e.set(t_a);
+                chainProbe(e, t_a, t_g0, t_g1, t_st, no, hit);
+                e.op(W.br);
+                e.uleb(e.nest - no);
+                e.close();
+                // compiled (`ready`); referenced (clock)
+                e.get(t_a);
+                e.addr();
+                e.mem(W.i64_load32_u, 2, jst_off);
+                e.tee(t_st);
+                e.k64(compiled);
+                e.op(W.i64_lt_u);
+                e.op(W.br_if);
+                e.uleb(e.nest - no);
+                e.get(t_st);
+                e.k64(ref_bit);
+                e.op(W.i64_or);
+                e.set(t_st);
+                e.get(t_a);
+                e.addr();
+                e.mem(W.i64_load16_u, 1, @offsetOf(Block, "ninsn"));
+                e.set(t_n);
+                e.get(t_st);
+                e.k64(slot_mask);
+                e.op(W.i64_and);
+                e.k64(chain_base);
+                e.op(W.i64_add);
+                e.set(t_slot);
+            }
             // the budget covers it: charge it
-            e.get(t_a);
-            e.addr();
-            e.mem(W.i64_load16_u, 1, @offsetOf(Block, "ninsn"));
-            e.set(t_g0);
             e.get(l_jl);
-            e.get(t_g0);
+            e.get(t_n);
             e.op(W.i64_lt_u);
             e.op(W.br_if);
             e.uleb(e.nest - no);
             e.get(l_jl);
-            e.get(t_g0);
+            e.get(t_n);
             e.op(W.i64_sub);
             e.set(l_jl);
             // referenced (clock), and the block entered (`enter`)
             e.get(t_a);
             e.addr();
             e.get(t_st);
-            e.k64(ref_bit);
-            e.op(W.i64_or);
             e.mem(W.i64_store32, 2, jst_off);
             e.get(l_cpu);
             e.addr();
             e.get(t_a);
             e.mem(W.i64_store, 3, jit_off + @offsetOf(State, "cur"));
             // its slot
-            e.get(t_st);
-            e.k64(slot_mask);
-            e.op(W.i64_and);
-            e.k64(chain_base);
-            e.op(W.i64_add);
-            e.set(t_a);
             e.get(l_x);
             e.get(l_cpu);
             e.get(l_irq);
             e.get(l_jl);
-            e.get(t_a);
+            e.get(t_slot);
             if (e.mem32) e.op(W.i32_wrap);
             e.op(0x13); // return_call_indirect
             e.uleb(0); // type 0
@@ -2135,6 +2291,21 @@ pub fn Jit(comptime I: type) type {
             e.get(I.l_code);
             e.op(W.i64_or);
             e.op(W.@"return");
+        }
+
+        /// Push the address of the chain cache's entry for l_npc.
+        fn chainEnt(e: *Emit) void {
+            e.get(l_cpu);
+            e.k64(cc_off);
+            e.op(W.i64_add);
+            e.get(I.l_npc);
+            e.k64(2);
+            e.op(W.i64_shr_u);
+            e.k64(ncc - 1);
+            e.op(W.i64_and);
+            e.k64(@sizeOf(ChainEnt));
+            e.op(W.i64_mul);
+            e.op(W.i64_add);
         }
 
         /// The block at t_a holds pc l_npc and is valid under one of the
@@ -2174,6 +2345,8 @@ pub fn Jit(comptime I: type) type {
 }
 
 comptime {
+    // kwemu.zig takes two 16-byte op slots per chain cache entry from the arena.
+    std.debug.assert(@sizeOf(ChainEnt) == 32 and (ncc == 0 or std.math.isPowerOfTwo(ncc)));
     // TLB index (va >> 8) & dtlb_mask assumes 16-byte entries, a power-of-two
     // count, and read and write TLBs of the same length.
     std.debug.assert(@sizeOf(@typeInfo(@FieldType(@FieldType(Cpu, "priv"), "tlb_r")).array.child) == 16);

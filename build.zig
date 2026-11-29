@@ -60,8 +60,9 @@ pub fn build(b: *std.Build) void {
     // in `zig build test`, and the first seed.
     const a64_fuzz = b.option(u32, "kwemu-a64-fuzz", "kwemu: programs in the A64 tier-vs-reference block fuzz of zig build test (default: 0 = 300)") orelse 0;
     const a64_fuzz_seed = b.option(u64, "kwemu-a64-fuzz-seed", "kwemu: first seed of the A64 block fuzz (default: 1)") orelse 1;
-    const kw_opts_mod = kwOptions(b, stats, jit, jit_threshold, jit_grow, jit_region_max, jit_region_static, jit_region_page, jit_chain, a64_ref, a64_fuzz, a64_fuzz_seed);
-    const kw_opts_jit_mod = if (jit) kw_opts_mod else kwOptions(b, stats, true, jit_threshold, jit_grow, jit_region_max, jit_region_static, jit_region_page, jit_chain, a64_ref, a64_fuzz, a64_fuzz_seed);
+    const jit_chain_cache = b.option(bool, "kwemu-jit-chain-cache", "kwemu: with -Dkwemu-jit-chain, a compiled block finds the next compiled block in a small cache keyed by pc before the full block lookup (default: true)") orelse true;
+    const kw_opts_mod = kwOptions(b, stats, jit, jit_threshold, jit_grow, jit_region_max, jit_region_static, jit_region_page, jit_chain, jit_chain_cache, a64_ref, a64_fuzz, a64_fuzz_seed);
+    const kw_opts_jit_mod = if (jit) kw_opts_mod else kwOptions(b, stats, true, jit_threshold, jit_grow, jit_region_max, jit_region_static, jit_region_page, jit_chain, jit_chain_cache, a64_ref, a64_fuzz, a64_fuzz_seed);
     const wasm64 = b.resolveTargetQuery(.{
         .cpu_arch = .wasm64,
         .os_tag = .freestanding,
@@ -219,7 +220,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&a64_e2e.step);
 }
 
-fn kwOptions(b: *std.Build, stats: bool, jit: bool, jit_threshold: u32, jit_grow: u32, jit_region_max: u32, jit_region_static: bool, jit_region_page: bool, jit_chain: bool, a64_ref: bool, a64_fuzz: u32, a64_fuzz_seed: u64) *std.Build.Module {
+fn kwOptions(b: *std.Build, stats: bool, jit: bool, jit_threshold: u32, jit_grow: u32, jit_region_max: u32, jit_region_static: bool, jit_region_page: bool, jit_chain: bool, jit_chain_cache: bool, a64_ref: bool, a64_fuzz: u32, a64_fuzz_seed: u64) *std.Build.Module {
     const o = b.addOptions();
     o.addOption(bool, "a64_ref", a64_ref);
     o.addOption(u32, "a64_fuzz", a64_fuzz);
@@ -232,6 +233,7 @@ fn kwOptions(b: *std.Build, stats: bool, jit: bool, jit_threshold: u32, jit_grow
     o.addOption(bool, "jit_region_static", jit_region_static);
     o.addOption(bool, "jit_region_page", jit_region_page);
     o.addOption(bool, "jit_chain", jit_chain);
+    o.addOption(bool, "jit_chain_cache", jit_chain_cache);
     return o.createModule();
 }
 

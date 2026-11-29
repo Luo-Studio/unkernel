@@ -114,7 +114,9 @@ const nblocks = 2 * nsets;
 /// compiled (`tenure`). A full nursery is reset without touching compiled
 /// code (`resetNursery`); the tenured part is a ring whose oldest blocks
 /// make room (their code is dropped).
-const nops = 448 * 1024;
+/// The JIT's chain cache (jitcore.zig, `ChainEnt`; 2 slots' worth per entry)
+/// comes out of the nursery, so that struct kw_cpu keeps its size.
+const nops = 448 * 1024 - 2 * jc.ncc;
 /// The tenured ring's size in ops (the nursery has the rest, 320K): it holds
 /// the compiled set of one run of a Bun-based program, and a smaller
 /// nursery made npm slower (a64/performance.md, Tenured ring).
@@ -865,6 +867,17 @@ pub const Cpu = extern struct {
         const b1 = &self.priv.blocks[set + 1];
         if (b1.pc == pc and (b1.tgen == g0 or b1.tgen == g1)) return b1;
         return self.lookupSlow(D, set, pc);
+    }
+
+    /// The generation word of the exec-TLB way under which block b passes
+    /// `lookupIn`'s test now (the way of b.pc's set whose generation is
+    /// b.tgen), or null when b is not trusted now. For the JIT's chain cache
+    /// (jitcore.zig, `ChainEnt`).
+    pub fn trustGen(self: *Cpu, b: *const Block) ?*const u64 {
+        const x = self.priv.tlb_x[2 * @as(usize, @intCast((b.pc >> page_shift) & (tlb_n - 1))) ..][0..2];
+        if (x[0].gen == b.tgen) return &x[0].gen;
+        if (x[1].gen == b.tgen) return &x[1].gen;
+        return null;
     }
 
     /// JIT static regions (-Dkwemu-jit-region-static): make the block at pc
