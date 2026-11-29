@@ -40,8 +40,151 @@ pub const kinds = [_]ops.H{
     .ldp_q_w, .stp_q,   .stp_q_w,
 };
 
-/// This family's part of the module's emission state (`e.x.mem`).
-pub const Ext = struct {};
+/// This family's part of the module's emission state (`e.x.mem`): the
+/// shared data-TLB checks of the member being emitted (`beginMember`).
+pub const Ext = struct {
+    role: [max_ops]Role = @splat(.{}),
+};
+
+/// Op indices a plan covers (a block's ops; later ones check alone).
+const max_ops = 72;
+
+/// How op k of the member reaches memory. A group is a run of accesses
+/// through one base register, all loads or all stores (the two TLBs), with
+/// immediate offsets and no writeback, while the base keeps its value and
+/// no `generic` op runs between them, whose bytes lie within
+/// jc.tlb_group bytes. Its first access (the leader) checks the data TLB
+/// once for the whole range [base + lo, base + hi) and keeps the host
+/// address of base + lo in a local; the others (followers) address memory
+/// from that local with the offset in the instruction, without a check.
+/// A miss hands the leader back before it executes, as a miss of the
+/// leader's own access does, so nothing of the group has run; the
+/// interpreter then performs each access exactly. Only a range that
+/// straddles a page end is handed back where single checks would not
+/// have been (the span limit keeps that rare). Nothing in compiled code
+/// changes a TLB entry or a mapping between the leader and a follower.
+const Role = struct {
+    kind: enum(u2) { alone, leader, follower } = .alone,
+    /// The local that holds the host address of base + lo.
+    loc: u8 = 0,
+    /// The group's lowest offset (two's complement) and, at the leader,
+    /// the bytes the check covers.
+    lo: u64 = 0,
+    span: u32 = 0,
+};
+
+/// The locals that hold a group's host address (cm.l_mem + 1..3; l_host
+/// is cm.l_mem + 0).
+const n_gloc = cm.n_mem - 1;
+
+/// Base, direction, offset and length of an access that can join a group.
+const Acc = struct { base: u8, store: bool, off: i64, len: u32 };
+
+fn groupable(o: Op) ?Acc {
+    const off: i64 = @bitCast(o.imm);
+    const a: Acc = switch (o.h) {
+        .ldr8_i, .ldr16_i, .ldr32_i, .ldr64_i => .{ .base = o.b, .store = false, .off = off, .len = @intCast(width(o.h)) },
+        .str8_i, .str16_i, .str32_i, .str64_i => .{ .base = o.b, .store = true, .off = off, .len = @intCast(width(o.h)) },
+        .ldp32, .ldp64 => .{ .base = o.b, .store = false, .off = off, .len = @intCast(2 * width(o.h)) },
+        .stp32, .stp64 => .{ .base = o.b, .store = true, .off = off, .len = @intCast(2 * width(o.h)) },
+        .ldr_q_i => .{ .base = o.b, .store = false, .off = off, .len = 16 },
+        .str_q_i => .{ .base = o.b, .store = true, .off = off, .len = 16 },
+        .ldp_q => .{ .base = o.b, .store = false, .off = off, .len = 32 },
+        .stp_q => .{ .base = o.b, .store = true, .off = off, .len = 32 },
+        .ldr_v => if (o.e == 0) .{ .base = o.b, .store = false, .off = off, .len = @as(u32, 1) << @intCast(o.d) } else return null,
+        else => return null,
+    };
+    // XZR: a literal's absolute address; offsets far from 0: leave alone.
+    if (a.base == ops.zr or a.off < -4096 or a.off > 4096) return null;
+    return a;
+}
+
+/// Plan the shared checks of a member's ops (see `Role`).
+fn plan(e: *Emit, o: []const Op) void {
+    const G = struct { base: u8, store: bool, live: bool, lead: usize, last: usize, n: u32, lo: i64, hi: i64, loc: u8 = 0 };
+    var gs: [max_ops]G = undefined;
+    var ng: usize = 0;
+    var grp: [max_ops]u8 = @splat(0xff);
+    const n = @min(o.len, max_ops);
+    for (o[0..n], 0..) |x, k| {
+        if (groupable(x)) |a| {
+            var at: ?usize = null;
+            for (gs[0..ng], 0..) |*g, i| {
+                if (!g.live or g.base != a.base or g.store != a.store) continue;
+                const lo = @min(g.lo, a.off);
+                const hi = @max(g.hi, a.off + a.len);
+                if (hi - lo > jc.tlb_group) {
+                    g.live = false;
+                    break;
+                }
+                g.lo = lo;
+                g.hi = hi;
+                g.n += 1;
+                g.last = k;
+                at = i;
+                break;
+            }
+            if (at) |i| grp[k] = @intCast(i) else {
+                gs[ng] = .{ .base = a.base, .store = a.store, .live = true, .lead = k, .last = k, .n = 1, .lo = a.off, .hi = a.off + a.len };
+                grp[k] = @intCast(ng);
+                ng += 1;
+            }
+        }
+        // A write to the base ends its groups (after this op's own access);
+        // a generic op (it may do anything) ends all of them.
+        const wr = if (jit.family(x.h) == .none) std.math.maxInt(u32) else jit.usage(x).write;
+        for (gs[0..ng]) |*g| {
+            if (g.live and g.base < 32 and wr & (@as(u32, 1) << @intCast(g.base)) != 0) g.live = false;
+        }
+    }
+    // Locals for the groups of two or more accesses, in leader order.
+    var holder_last: [n_gloc]usize = @splat(0);
+    var held: [n_gloc]bool = @splat(false);
+    for (gs[0..ng]) |*g| {
+        g.loc = 0;
+        if (g.n < 2) continue;
+        for (0..n_gloc) |j| {
+            if (held[j] and holder_last[j] >= g.lead) continue;
+            held[j] = true;
+            holder_last[j] = g.last;
+            g.loc = @intCast(cm.l_mem + 1 + j);
+            break;
+        }
+    }
+    for (0..n) |k| {
+        if (grp[k] == 0xff) continue;
+        const g = &gs[grp[k]];
+        if (g.loc == 0) continue;
+        e.x.mem.role[k] = .{
+            .kind = if (k == g.lead) .leader else .follower,
+            .loc = g.loc,
+            .lo = @bitCast(g.lo),
+            .span = @intCast(g.hi - g.lo),
+        };
+    }
+}
+
+/// The address of a grouped access on the stack (as a memory operand) and
+/// its offset from it: the leader checks the group's range and keeps the
+/// host address, a follower takes it.
+fn groupAddr(e: *Emit, o: Op, at: At, r: Role, tlb_off: u64) u64 {
+    if (r.kind == .leader) {
+        vaImm(e, o.b, r.lo);
+        e.tlbCheck(at.k, at.pc, tlb_off, r.span);
+        if (e.mem32) e.op(W.i64_ext_u);
+        e.tee(r.loc);
+        e.addr();
+    } else {
+        e.get(r.loc);
+        e.addr();
+    }
+    return o.imm -% r.lo;
+}
+/// Push the group's host address again (the second part of a pair).
+fn groupHost(e: *Emit, r: Role) void {
+    e.get(r.loc);
+    e.addr();
+}
 
 /// The host address of a pair or Q access (i64), kept for its other parts.
 const l_host: u32 = cm.l_mem;
@@ -213,6 +356,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
     const r_off = jc.tlb_r_off;
     const w_off = jc.tlb_w_off;
     const size = width(o.h);
+    if (at.k < max_ops and e.x.mem.role[at.k].kind != .alone) return emitGrouped(e, o, at, e.x.mem.role[at.k]);
     switch (o.h) {
         .ldr8_i, .ldr16_i, .ldr32_i, .ldr64_i, .ldr8_w, .ldr16_w, .ldr32_w, .ldr64_w, .ldr8_r, .ldr16_r, .ldr32_r, .ldr64_r => {
             const wb = switch (o.h) {
@@ -375,8 +519,120 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
     }
 }
 
+/// A grouped access (`Role`; `groupable` kinds only): as `emit`, with the
+/// address from `groupAddr` and the offsets of its parts added to `d`.
+fn emitGrouped(e: *Emit, o: Op, at: At, r: Role) void {
+    const size = width(o.h);
+    switch (o.h) {
+        .ldr8_i, .ldr16_i, .ldr32_i, .ldr64_i => {
+            const d = groupAddr(e, o, at, r, jc.tlb_r_off);
+            const signed = o.d != 0;
+            e.mem(loadOp(size, signed), 0, d);
+            if (signed and o.g & 1 != 0) {
+                e.k64(0xffff_ffff);
+                e.op(W.i64_and);
+            }
+            cm.set(e, o.a);
+        },
+        .str8_i, .str16_i, .str32_i, .str64_i => {
+            const d = groupAddr(e, o, at, r, jc.tlb_w_off);
+            cm.get(e, o.a);
+            e.mem(storeOp(size), 0, d);
+        },
+        .ldp32, .ldp64 => {
+            const d = groupAddr(e, o, at, r, jc.tlb_r_off);
+            const signed = o.d != 0; // LDPSW
+            e.mem(loadOp(size, signed), 0, d);
+            cm.set(e, o.a);
+            groupHost(e, r);
+            e.mem(loadOp(size, signed), 0, d + size);
+            cm.set(e, o.c); // after Rt: Rt2 wins when they are equal
+        },
+        .stp32, .stp64 => {
+            const d = groupAddr(e, o, at, r, jc.tlb_w_off);
+            cm.get(e, o.a);
+            e.mem(storeOp(size), 0, d);
+            groupHost(e, r);
+            cm.get(e, o.c);
+            e.mem(storeOp(size), 0, d + size);
+        },
+        .ldr_v => {
+            const n: u64 = @as(u64, 1) << @intCast(o.d);
+            const d = groupAddr(e, o, at, r, jc.tlb_r_off);
+            e.mem(loadOp(n, false), 0, d);
+            cm.setScalar(e, o.a);
+        },
+        .ldr_q_i => {
+            const d = groupAddr(e, o, at, r, jc.tlb_r_off);
+            if (e.simd) {
+                vmem(e, cm.S.v128_load, d);
+                cm.setV(e, vreg(o.a));
+            } else {
+                e.mem(W.i64_load, 0, d);
+                cm.set(e, o.a);
+                groupHost(e, r);
+                e.mem(W.i64_load, 0, d + 8);
+                cm.set(e, o.a + 1);
+            }
+        },
+        .str_q_i => {
+            const d = groupAddr(e, o, at, r, jc.tlb_w_off);
+            if (e.simd) {
+                cm.getV(e, vreg(o.a));
+                vmem(e, cm.S.v128_store, d);
+            } else {
+                cm.get(e, o.a);
+                e.mem(W.i64_store, 0, d);
+                groupHost(e, r);
+                cm.get(e, o.a + 1);
+                e.mem(W.i64_store, 0, d + 8);
+            }
+        },
+        .ldp_q => {
+            const d = groupAddr(e, o, at, r, jc.tlb_r_off);
+            if (e.simd) {
+                vmem(e, cm.S.v128_load, d);
+                cm.setV(e, vreg(o.a));
+                groupHost(e, r);
+                vmem(e, cm.S.v128_load, d + 16);
+                cm.setV(e, vreg(o.c));
+            } else {
+                e.mem(W.i64_load, 0, d);
+                cm.set(e, o.a);
+                const rest = [3]struct { u64, u8 }{ .{ 8, o.a + 1 }, .{ 16, o.c }, .{ 24, o.c + 1 } };
+                for (rest) |p| {
+                    groupHost(e, r);
+                    e.mem(W.i64_load, 0, d + p[0]);
+                    cm.set(e, p[1]);
+                }
+            }
+        },
+        .stp_q => {
+            const d = groupAddr(e, o, at, r, jc.tlb_w_off);
+            if (e.simd) {
+                cm.getV(e, vreg(o.a));
+                vmem(e, cm.S.v128_store, d);
+                groupHost(e, r);
+                cm.getV(e, vreg(o.c));
+                vmem(e, cm.S.v128_store, d + 16);
+            } else {
+                cm.get(e, o.a);
+                e.mem(W.i64_store, 0, d);
+                const rest = [3]struct { u64, u8 }{ .{ 8, o.a + 1 }, .{ 16, o.c }, .{ 24, o.c + 1 } };
+                for (rest) |p| {
+                    groupHost(e, r);
+                    cm.get(e, p[1]);
+                    e.mem(W.i64_store, 0, d + p[0]);
+                }
+            }
+        },
+        else => unreachable,
+    }
+}
+
 pub fn beginMember(e: *Emit, o: []const Op) void {
-    _ = .{ e, o };
+    e.x.mem = .{};
+    if (jc.tlb_group != 0) plan(e, o);
 }
 
 pub fn sync(e: *Emit) void {

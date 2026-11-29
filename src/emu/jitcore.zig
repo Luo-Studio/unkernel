@@ -170,6 +170,9 @@ pub const ChainEnt = extern struct {
 /// never holds `xgen`, whatever pc a guest branches to.
 const chain_none: ChainEnt = .{ .pc = std.math.maxInt(u64), .xgen = 1, .blk = 0, .st = 0, .xoff = czero_off, .n = 0, .slot = 0 };
 pub const chain_cache = options.jit_chain and options.jit_chain_cache;
+/// -Dkwemu-jit-tlb-group: the span (bytes) within which accesses through one
+/// base register share a data-TLB check (a64/jit/mem.zig); 0: off.
+pub const tlb_group: u32 = options.jit_tlb_group;
 /// Entries of the chain cache (a power of two; 32 bytes each, taken from the
 /// op arena's nursery: kwemu.zig, `nops`).
 pub const ncc = if (enabled and chain_cache) 4096 else 0;
