@@ -17,5 +17,17 @@ unkerneldriver conformance (JIT, guard pages) PASS.
 A/B against the ship kernel (JIT on, 8 interleaved rounds, load 10-14, median host CPU ms; the ship file run again
 as an A/A control): py_startup 1035 -> 1002 (-3.2%), pip --version 7420 -> 7293 (-1.7%), gzip 8 MB 3188 -> 2970
 (-6.8%), exec true x1000 4705 -> 4626 (-1.7%); A/A -0.8%, +2.1%, -0.6%, -0.6%.
-Boot with "kw_randmaps=boot" (the platform default). Corpus files are per kernel build: write a new
-unkernel.wasm.jitcorpus.gz for this kernel (i-corpus-notes.md says how).
+Boot with "kw_randmaps=boot" (the platform default).
+unkernel-night-41dc144.wasm.jitcorpus.gz (sha256 78a93e0e6f2161dcae45d278ecd3e54dfed32bb36e06e7005b2575f8995901ef):
+  the shipped JIT corpus for this kernel build (2170 modules; corpus files serve only the kernel build that wrote them).
+  Written by platform claude/project-thread-sq1vnv b860c5dd4 (wazy uk-hop 1e44a2c): unkernel-bench suite -distro alpine
+  -data alpine-data.img -jit -guard -cmdline-append kw_randmaps=boot -warmup <DefaultJITWarmup> -cases
+  py_startup,pip_version,node_startup,exec_true_300 -reps 2 -mem 1024 -jit-corpus-out. Put it next to the kernel as
+  <kernel>.jitcorpus.gz.
+On b860c5dd4 with each kernel's own corpus (6 rounds, quiet host, load 0.8-1.0, median CPU ms, ship file again as
+A/A): py_startup 836 -> 772 (-7.6%), pip 6404 -> 6368 (-0.6%), gzip 8 MB 3058 -> 2786 (-8.9%), exec true x1000
+4381 -> 4330 (-1.2%); A/A -0.7%, +2.7%, -1.0%, +3.0%. Gates on b860c5dd4 with this corpus next to the kernel:
+TestJITMatchesInterpreter (3314 modules, 2111 probe hits, identical) + Python, linuxrunner/unkernel PASS;
+unkerneldriver PASS except TestChildLoadsJITCorpus, which fails the same way for the ship kernel with its own
+shipped corpus (a child loads at most 1024 modules of a 2157-2173 module parent corpus) and passes without a
+shipped corpus: a test limit, not the kernel.
