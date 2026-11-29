@@ -667,8 +667,12 @@ fn mayMiss(comptime h: H) bool {
 
 /// A memory op that returned .slow from runOps' switch, run through the
 /// full access path (TLB fill, faults, stores into decoded code).
-noinline fn slowOp(w: u64, o: [*]const Op, x: [*]u64, cpu: *Cpu, end_pc: u64) Next {
+/// It loads the op word again (a volatile load, so that LLVM does not reuse
+/// runOps' copy): if runOps passed it, the word would be live across every
+/// handler, and wazy then stores it to the stack at every dispatch.
+noinline fn slowOp(o: [*]const Op, x: [*]u64, cpu: *Cpu, end_pc: u64) Next {
     @setEvalBranchQuota(10000);
+    const w = @as(*const volatile u64, @ptrCast(o)).*;
     return switch (@as(H, @enumFromInt(@as(u8, @truncate(w))))) {
         inline else => |h| if (comptime mayMiss(h)) doOp(false, h, w, o, x, cpu, end_pc) else unreachable,
     };
@@ -710,7 +714,7 @@ pub fn runOps(o0: [*]const Op, x: [*]u64, cpu: *Cpu, end_pc: u64, pc0: u64, n: u
             // A memory op off its fast path: its slow path is a call
             // outside the switch, so the registers it clobbers are put back
             // on this edge only, not on the hit path of every access.
-            if (r == .slow) r = slowOp(w, o, x, cpu, end_pc);
+            if (r == .slow) r = slowOp(o, x, cpu, end_pc);
         }
         if (r != .cont) {
             if (r == .done and x[ops.zr] == pc0 and left >= n and tier.quiet(cpu)) {
