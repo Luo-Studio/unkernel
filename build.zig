@@ -63,7 +63,7 @@ pub fn build(b: *std.Build) void {
     const jit_chain_cache = b.option(bool, "kwemu-jit-chain-cache", "kwemu: with -Dkwemu-jit-chain, a compiled block finds the next compiled block in a small cache keyed by pc before the full block lookup (default: true)") orelse true;
     // Loads and stores of one block through the same base register whose bytes
     // lie within this many bytes share one data-TLB check (src/a64/jit/mem.zig).
-    const jit_tlb_group = b.option(u32, "kwemu-jit-tlb-group", "kwemu: JIT accesses through one unchanged base register within this many bytes share one data-TLB check (default: 64; 0 = a check per access)") orelse 64;
+    const jit_tlb_group = b.option(u32, "kwemu-jit-tlb-group", "kwemu: JIT accesses through one unchanged base register within this many bytes share one data-TLB check (default: 128; 0 = a check per access)") orelse 128;
     const kw_opts_mod = kwOptions(b, stats, jit, jit_threshold, jit_grow, jit_region_max, jit_region_static, jit_region_page, jit_chain, jit_chain_cache, jit_tlb_group, a64_ref, a64_fuzz, a64_fuzz_seed);
     const kw_opts_jit_mod = if (jit) kw_opts_mod else kwOptions(b, stats, true, jit_threshold, jit_grow, jit_region_max, jit_region_static, jit_region_page, jit_chain, jit_chain_cache, jit_tlb_group, a64_ref, a64_fuzz, a64_fuzz_seed);
     const wasm64 = b.resolveTargetQuery(.{
