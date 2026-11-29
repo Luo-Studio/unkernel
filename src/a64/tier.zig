@@ -401,7 +401,7 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
         left += blk.ninsn - k;
         cpu.priv.smc = 0;
         switch (r.next) {
-            .done, .cont, .side => unreachable,
+            .done, .cont, .side, .slow => unreachable,
             .fault => {
                 regs.pc = pcAt(cpu, blk, k);
                 return event(cpu, .fault, cpu.priv.fault_access, cpu.priv.fault_addr, 0);
