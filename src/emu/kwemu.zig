@@ -869,6 +869,20 @@ pub const Cpu = extern struct {
         return self.lookupSlow(D, set, pc);
     }
 
+    /// `lookupIn`'s fast test only: the block at pc when one of its set's
+    /// two ways holds it and is trusted now, else null (nothing changes).
+    pub inline fn lookupFast(self: *Cpu, pc: u64) ?*Block {
+        const set = blockSet(pc);
+        const x = self.priv.tlb_x[2 * @as(usize, @intCast((pc >> page_shift) & (tlb_n - 1))) ..][0..2];
+        const g0 = x[0].gen;
+        const g1 = x[1].gen;
+        const b0 = &self.priv.blocks[set];
+        if (b0.pc == pc and (b0.tgen == g0 or b0.tgen == g1)) return b0;
+        const b1 = &self.priv.blocks[set + 1];
+        if (b1.pc == pc and (b1.tgen == g0 or b1.tgen == g1)) return b1;
+        return null;
+    }
+
     /// The generation word of the exec-TLB way under which block b passes
     /// `lookupIn`'s test now (the way of b.pc's set whose generation is
     /// b.tgen), or null when b is not trusted now. For the JIT's chain cache

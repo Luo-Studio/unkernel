@@ -360,7 +360,7 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
                 }
                 if (code >= jc.code_done) {
                     if (code >= jc.code_side) left += blk.ninsn - (code - jc.code_side + 1);
-                    left_region = true;
+                    left_region = jc.grow_possible or kwemu.stats_on;
                     if (irq) |p| if (p.* != 0) return stopEvent(cpu, .interrupt, .compiled, blk.pc);
                     _ = epochCheck(cpu);
                     continue;
@@ -380,50 +380,75 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
                 if (kwemu.stats_on) axReason(cpu, Ax.countdown);
             }
         }
-        x[ops.zr] = 0; // XZR while the ops run (compiled code left pc there)
-        // Self-loop passes that fit `cap` run inside runOps.
-        const r = opexec.runOps(o, x, cpu, blk.end_pc, blk.pc, blk.ninsn, cap);
-        const passes = cap - r.left;
-        left -= passes;
-        if (jc.enabled and passes != 0) jc.loopDone(blk, passes);
-        if (r.next == .done or r.next == .side) {
-            if (r.next == .side) {
-                // Side exit after k + 1 instructions: refund the rest.
-                const k = (@intFromPtr(r.op) - @intFromPtr(first)) / @sizeOf(Op);
-                left += blk.ninsn - (k + 1);
+        // Interpreted passes. A plain block that follows (never compiled, or
+        // counting down with more than its own length to go: `ready` would
+        // only count it) runs here too, without the loop head above.
+        while (true) {
+            x[ops.zr] = 0; // XZR while the ops run (compiled code left pc there)
+            // Self-loop passes that fit `cap` run inside runOps.
+            const r = opexec.runOps(o, x, cpu, blk.end_pc, blk.pc, blk.ninsn, cap);
+            const passes = cap - r.left;
+            left -= passes;
+            if (jc.enabled and passes != 0) jc.loopDone(blk, passes);
+            if (r.next == .done or r.next == .side) {
+                if (r.next == .side) {
+                    // Side exit after k + 1 instructions: refund the rest.
+                    const k = (@intFromPtr(r.op) - @intFromPtr(first)) / @sizeOf(Op);
+                    left += blk.ninsn - (k + 1);
+                }
+                if (irq) |p| if (p.* != 0) return stopEvent(cpu, .interrupt, .decoded, blk.pc);
+                _ = epochCheck(cpu);
+                if (left == 0) break;
+                const nb = cpu.lookupFast(regs.pc) orelse break;
+                if (nb.ninsn > left) break;
+                cap = left - nb.ninsn;
+                if (comptime jc.enabled) {
+                    const st = nb.jx.st;
+                    if (st != jc.never) {
+                        if (st >= jc.compiled or st <= nb.ninsn) break;
+                        nb.jx.st = st - nb.ninsn;
+                        cap = @min(cap, st - nb.ninsn);
+                    }
+                    if (kwemu.stats_on) axReason(cpu, if (st == jc.never) Ax.never else Ax.countdown);
+                }
+                kwemu.count(cpu, "blocks", 1);
+                kwemu.count(cpu, "block_insns", nb.ninsn);
+                left -= nb.ninsn;
+                blk = nb;
+                first = arena + cpu.opIndex(blk.op);
+                o = first;
+                continue;
+            }
+            // Left the block early: k instructions before r.op retired.
+            const k: usize = (@intFromPtr(r.op) - @intFromPtr(first)) / @sizeOf(Op);
+            left += blk.ninsn - k;
+            cpu.priv.smc = 0;
+            switch (r.next) {
+                .done, .cont, .side, .slow => unreachable,
+                .fault => {
+                    regs.pc = pcAt(cpu, blk, k);
+                    return event(cpu, .fault, cpu.priv.fault_access, cpu.priv.fault_addr, 0);
+                },
+                .trap => {
+                    regs.pc = pcAt(cpu, blk, k);
+                    if (h.trap == .syscall) left -= 1; // SVC retires
+                    return trapEvent(cpu, regs);
+                },
+                .counter => {
+                    // MRS CNTVCT_EL0: retires with the instructions retired before it.
+                    regs.pc = pcAt(cpu, blk, k);
+                    branch.finishCounter(s, cpu.icount +% (start - left));
+                    left -= 1;
+                },
+                .stop => {
+                    left -= 1;
+                    regs.pc = pcAt(cpu, blk, k + 1);
+                },
             }
             if (irq) |p| if (p.* != 0) return stopEvent(cpu, .interrupt, .decoded, blk.pc);
             _ = epochCheck(cpu);
-            continue;
+            break;
         }
-        // Left the block early: k instructions before r.op retired.
-        const k: usize = (@intFromPtr(r.op) - @intFromPtr(first)) / @sizeOf(Op);
-        left += blk.ninsn - k;
-        cpu.priv.smc = 0;
-        switch (r.next) {
-            .done, .cont, .side, .slow => unreachable,
-            .fault => {
-                regs.pc = pcAt(cpu, blk, k);
-                return event(cpu, .fault, cpu.priv.fault_access, cpu.priv.fault_addr, 0);
-            },
-            .trap => {
-                regs.pc = pcAt(cpu, blk, k);
-                if (h.trap == .syscall) left -= 1; // SVC retires
-                return trapEvent(cpu, regs);
-            },
-            .counter => {
-                // MRS CNTVCT_EL0: retires with the instructions retired before it.
-                regs.pc = pcAt(cpu, blk, k);
-                branch.finishCounter(s, cpu.icount +% (start - left));
-                left -= 1;
-            },
-            .stop => {
-                left -= 1;
-                regs.pc = pcAt(cpu, blk, k + 1);
-            },
-        }
-        if (irq) |p| if (p.* != 0) return stopEvent(cpu, .interrupt, .decoded, blk.pc);
-        _ = epochCheck(cpu);
     }
 }
 
